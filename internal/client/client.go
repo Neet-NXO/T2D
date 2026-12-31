@@ -1,888 +1,413 @@
+// Package client 实现 T2D 客户端：本地 UDP <-> 上/下行两组独立的 TCP lane。
 package client
 
 import (
 	"context"
-	"errors"
+	"crypto/rand"
 	"fmt"
-	"io"
-	"log"
-	"math/rand"
+	mrand "math/rand/v2"
 	"net"
 	"net/netip"
-	"os"
-	"os/signal"
-	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"t2d/internal/config"
 	"t2d/internal/crypto"
-	"t2d/internal/protocol"
-	"t2d/internal/session"
+	"t2d/internal/lane"
+	"t2d/internal/logx"
+	"t2d/internal/reorder"
 	"t2d/internal/stats"
 	"t2d/internal/tcpopt"
-
-	"github.com/panjf2000/gnet/v2/pkg/pool/goroutine"
+	"t2d/internal/tunnel"
+	"t2d/internal/txq"
+	"t2d/internal/udpio"
+	"t2d/internal/wire"
 )
 
-type upstreamLane struct {
-	id        int
-	ring      *upstreamRing
-	reconnect chan struct{}
-
-	mu   sync.Mutex
-	conn net.Conn
-}
-
-type downstreamLane struct {
-	id         int
-	reconnect  chan struct{}
-	registerCh chan uint32
-
-	mu   sync.Mutex
-	conn net.Conn
+// session 对应一个本地 UDP 对端（通常是一个 WireGuard 接口）。
+type session struct {
+	id   uint32
+	addr netip.AddrPort
+	flow *txq.Flow
+	rx   *reorder.Buffer
+	last atomic.Int64
+	dead atomic.Bool // 已过期；读协程据此放弃缓存的指针
 }
 
 // Client 客户端结构
 type Client struct {
-	config            *config.Config
-	udpListener       *net.UDPConn
-	sessions          sync.Map // map[netip.AddrPort]*session.UDPSession
-	sessionsByID      sync.Map // map[uint32]*session.UDPSession
-	sessionCounter    uint32
-	maxUpstreamPacket int
-
-	upstreamLanes   []*upstreamLane
-	downstreamLanes []*downstreamLane
-
-	upstreamBatchMaxPackets int
-	upstreamBatchMaxBytes   int
-	upstreamBatchMaxDelay   time.Duration
-	upstreamStripeEnabled   bool
-	downstreamHeartbeat     time.Duration
-	upstreamZeroCopy        bool
-
-	ctx              context.Context
-	cancel           context.CancelFunc
-	stats            *stats.Stats
-	pool             *goroutine.Pool
-	upstreamCipher   crypto.Cipher // 上行加密器
-	downstreamCipher crypto.Cipher // 下行加密器
+	cfg        *config.Config
+	id         [16]byte
+	upSuite    *crypto.Suite
+	downSuite  *crypto.Suite
+	udp        *udpio.Conn
+	up         *tunnel.Sender
+	down       *tunnel.Receiver
+	stats      *stats.Stats
+	readErrs   logx.Limiter
+	oversize   logx.Limiter
+	writeErrs  logx.Limiter
+	mu         sync.RWMutex
+	byAddr     map[netip.AddrPort]*session
+	byID       map[uint32]*session
+	nextID     uint32
+	downLanes  int
+	conns      map[*lane.Conn]struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	connectedN [2]atomic.Int32
 }
 
 // New 创建新的客户端实例
 func New(cfg *config.Config) (*Client, error) {
+	upSuite, err := crypto.NewSuite(crypto.Config{Type: crypto.CipherType(cfg.UpstreamCrypto.Type), Password: cfg.UpstreamCrypto.Password})
+	if err != nil {
+		return nil, fmt.Errorf("upstream_crypto: %w", err)
+	}
+	downSuite, err := crypto.NewSuite(crypto.Config{Type: crypto.CipherType(cfg.DownstreamCrypto.Type), Password: cfg.DownstreamCrypto.Password})
+	if err != nil {
+		return nil, fmt.Errorf("downstream_crypto: %w", err)
+	}
+	for name, v := range map[string]string{"listen_addr": cfg.ListenAddr, "server_upstream": cfg.ServerUpstream, "server_downstream": cfg.ServerDownstream} {
+		if v == "" {
+			return nil, fmt.Errorf("%s is required in client mode", name)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-
-	pool := goroutine.Default()
-
-	upstreamCryptoConfig := &crypto.Config{
-		Type:     crypto.CipherType(cfg.UpstreamCrypto.Type),
-		Password: cfg.UpstreamCrypto.Password,
+	c := &Client{
+		cfg: cfg, upSuite: upSuite, downSuite: downSuite,
+		up: tunnel.NewSender(cfg.BufferSize), down: tunnel.NewReceiver(), stats: stats.New(),
+		byAddr: map[netip.AddrPort]*session{}, byID: map[uint32]*session{}, conns: map[*lane.Conn]struct{}{},
+		ctx: ctx, cancel: cancel,
 	}
-	upstreamCipher, err := crypto.NewCipher(upstreamCryptoConfig)
-	if err != nil {
+	if _, err := rand.Read(c.id[:]); err != nil {
 		cancel()
-		return nil, fmt.Errorf("failed to create upstream cipher: %w", err)
+		return nil, err
 	}
-
-	downstreamCryptoConfig := &crypto.Config{
-		Type:     crypto.CipherType(cfg.DownstreamCrypto.Type),
-		Password: cfg.DownstreamCrypto.Password,
-	}
-	downstreamCipher, err := crypto.NewCipher(downstreamCryptoConfig)
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("failed to create downstream cipher: %w", err)
-	}
-
-	maxUpstreamPacket := protocol.HeaderSize + cfg.MaxPacketSize + upstreamCipher.Overhead()
-	// Multi-lane path currently uses per-lane ring scheduling; keep UDP read path allocation-stable.
-	upstreamZeroCopy := false
-
-	upLaneCount := max(1, cfg.UpstreamLaneCount)
-	downLaneCount := max(1, cfg.DownstreamLaneCount)
-	upstreamLanes := make([]*upstreamLane, 0, upLaneCount)
-	for i := 0; i < upLaneCount; i++ {
-		upstreamLanes = append(upstreamLanes, &upstreamLane{
-			id:        i,
-			ring:      newUpstreamRing(cfg.UpstreamQueueSize, maxUpstreamPacket),
-			reconnect: make(chan struct{}, 1),
-		})
-	}
-	downstreamLanes := make([]*downstreamLane, 0, downLaneCount)
-	for i := 0; i < downLaneCount; i++ {
-		downstreamLanes = append(downstreamLanes, &downstreamLane{
-			id:         i,
-			reconnect:  make(chan struct{}, 1),
-			registerCh: make(chan uint32, 4096),
-		})
-	}
-
-	client := &Client{
-		config:                  cfg,
-		ctx:                     ctx,
-		cancel:                  cancel,
-		stats:                   stats.New(),
-		pool:                    pool,
-		maxUpstreamPacket:       maxUpstreamPacket,
-		upstreamLanes:           upstreamLanes,
-		downstreamLanes:         downstreamLanes,
-		upstreamBatchMaxPackets: cfg.UpstreamBatchMaxPackets,
-		upstreamBatchMaxBytes:   cfg.UpstreamBatchMaxBytes,
-		upstreamBatchMaxDelay:   time.Duration(cfg.UpstreamBatchMaxDelayMs) * time.Millisecond,
-		upstreamStripeEnabled:   cfg.UpstreamStripeEnabled,
-		downstreamHeartbeat:     time.Duration(cfg.HeartbeatIntervalMs) * time.Millisecond,
-		upstreamZeroCopy:        upstreamZeroCopy,
-		upstreamCipher:          upstreamCipher,
-		downstreamCipher:        downstreamCipher,
-	}
-	return client, nil
+	return c, nil
 }
 
 // Start 启动客户端
 func (c *Client) Start() error {
-	udpAddr, err := net.ResolveUDPAddr("udp", c.config.ListenAddr)
+	addr, err := net.ResolveUDPAddr("udp", c.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
-
-	udpNetwork := "udp"
-	if udpAddr.IP != nil && udpAddr.IP.To4() != nil {
-		udpNetwork = "udp4"
-	}
-	c.udpListener, err = net.ListenUDP(udpNetwork, udpAddr)
-	if err != nil {
+	if c.udp, err = udpio.Listen(addr, config.SocketBuffer); err != nil {
 		return err
 	}
-	if err := c.udpListener.SetReadBuffer(config.DefaultSocketBuffer); err != nil {
-		log.Printf("[WARN] Failed to set client UDP read buffer: %v", err)
-	}
-	if err := c.udpListener.SetWriteBuffer(config.DefaultSocketBuffer); err != nil {
-		log.Printf("[WARN] Failed to set client UDP write buffer: %v", err)
-	}
+	logx.Infof("Client listening on UDP %s (gro=%v gso=%v)", c.cfg.ListenAddr, c.udp.GRO(), c.udp.GSO())
 
-	log.Printf("[INFO] Client listening on UDP %s", c.config.ListenAddr)
-
-	for _, lane := range c.upstreamLanes {
-		go c.handleUpstreamWrites(lane)
-		go c.manageUpstreamConnection(lane)
+	upLanes := config.Lanes
+	if !tcpopt.LossTolerant() {
+		upLanes = config.FallbackLanes
+		logx.Warnf("BBR is unavailable on this host, using %d CUBIC lanes for upstream; run `modprobe tcp_bbr` for best performance on lossy links", upLanes)
 	}
-	for _, lane := range c.downstreamLanes {
-		go c.manageDownstreamConnection(lane)
+	for i := 0; i < upLanes; i++ {
+		c.goLane(wire.RoleUpstream, i)
 	}
+	c.ensureDownLanes(config.Lanes)
 
-	go c.handleUDP()
-	go c.cleanupSessions()
-	go c.printStats()
-
+	c.wg.Add(2)
+	go c.readUDP()
+	go c.housekeeping()
 	return nil
 }
 
 // Stop 停止客户端
 func (c *Client) Stop() error {
-	log.Println("[INFO] Shutting down client...")
+	logx.Infof("Shutting down client...")
+	c.logStats()
 	c.cancel()
-
-	for _, lane := range c.upstreamLanes {
-		lane.ring.close()
-		lane.mu.Lock()
-		if lane.conn != nil {
-			lane.conn.Close()
-			lane.conn = nil
-		}
-		lane.mu.Unlock()
+	c.up.Queue.Close()
+	if c.udp != nil {
+		c.udp.Close()
 	}
-	for _, lane := range c.downstreamLanes {
-		lane.mu.Lock()
-		if lane.conn != nil {
-			lane.conn.Close()
-			lane.conn = nil
-		}
-		lane.mu.Unlock()
+	c.mu.Lock()
+	for conn := range c.conns {
+		go conn.Close()
 	}
-
-	if c.udpListener != nil {
-		c.udpListener.Close()
+	c.mu.Unlock()
+	c.wg.Wait()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, s := range c.byID {
+		s.rx.Close()
 	}
-
 	return nil
 }
 
-// Run 运行客户端（阻塞直到收到信号）
-func (c *Client) Run() error {
-	if err := c.Start(); err != nil {
-		return err
+// ---------------------------------------------------------------- lane 管理
+
+func (c *Client) goLane(role wire.Role, id int) {
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.maintainLane(role, id)
+	}()
+}
+
+// ensureDownLanes 保证至少有 n 条下行 lane；服务端在握手应答中告知它需要的数量。
+func (c *Client) ensureDownLanes(n int) {
+	n = min(n, config.MaxLanes)
+	c.mu.Lock()
+	from := c.downLanes
+	c.downLanes = max(from, n)
+	c.mu.Unlock()
+	for i := from; i < n; i++ {
+		c.goLane(wire.RoleDownstream, i)
 	}
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	<-sigChan
-
-	return c.Stop()
 }
 
-func (c *Client) upstreamLaneForSession(sessionID uint32) *upstreamLane {
-	idx := int(sessionID % uint32(len(c.upstreamLanes)))
-	return c.upstreamLanes[idx]
-}
-
-func (c *Client) selectUpstreamLane(sessionID, sequenceID uint32) *upstreamLane {
-	if c.upstreamStripeEnabled {
-		idx := int(sequenceID % uint32(len(c.upstreamLanes)))
-		return c.upstreamLanes[idx]
+func (c *Client) maintainLane(role wire.Role, id int) {
+	addr, suite := c.cfg.ServerUpstream, c.upSuite
+	if role == wire.RoleDownstream {
+		addr, suite = c.cfg.ServerDownstream, c.downSuite
 	}
-	return c.upstreamLaneForSession(sessionID)
-}
-
-func (c *Client) downstreamLaneForSession(sessionID uint32) *downstreamLane {
-	idx := int(sessionID % uint32(len(c.downstreamLanes)))
-	return c.downstreamLanes[idx]
-}
-
-func (c *Client) manageUpstreamConnection(lane *upstreamLane) {
-	attempt := 0
-	for c.ctx.Err() == nil {
-		if c.getUpstreamConn(lane) != nil {
-			select {
-			case <-c.ctx.Done():
-				return
-			case <-lane.reconnect:
-				continue
-			}
-		}
-
-		log.Printf("[INFO] Connecting upstream lane %d to %s", lane.id, c.config.ServerUpstream)
-		conn, err := c.dialTCP(c.config.ServerUpstream, tcpopt.DirectionUpstream)
+	for attempt := 0; c.ctx.Err() == nil; {
+		started := time.Now()
+		conn, ack, err := c.connect(addr, suite, role, id)
 		if err != nil {
+			if c.ctx.Err() != nil {
+				return
+			}
 			delay := c.reconnectDelay(attempt)
 			attempt++
-			log.Printf("[ERROR] Failed to connect upstream lane %d: %v; retrying in %v", lane.id, err, delay)
-			if !c.waitReconnectDelay(delay, lane.reconnect) {
+			logx.Errorf("Failed to connect %s lane %d to %s: %v; retrying in %v", role, id, addr, err, delay.Round(time.Millisecond))
+			if !c.sleep(delay) {
 				return
 			}
 			continue
 		}
-
-		attempt = 0
-		lane.mu.Lock()
-		lane.conn = conn
-		lane.mu.Unlock()
-		go c.watchUpstreamConn(lane, conn)
-		c.drainReconnect(lane.reconnect)
-		log.Printf("[INFO] Connected upstream lane %d to %s", lane.id, c.config.ServerUpstream)
-	}
-}
-
-func (c *Client) watchUpstreamConn(lane *upstreamLane, conn net.Conn) {
-	var b [1]byte
-	_, err := conn.Read(b[:])
-	if c.ctx.Err() != nil {
-		return
-	}
-	lane.mu.Lock()
-	if lane.conn == conn {
-		lane.conn.Close()
-		lane.conn = nil
-	}
-	lane.mu.Unlock()
-	if err != nil && !errors.Is(err, io.EOF) && !isClosedError(err) {
-		log.Printf("[WARN] Upstream lane %d passive close: %v", lane.id, err)
-	}
-	c.notifyReconnect(lane.reconnect)
-}
-
-func (c *Client) manageDownstreamConnection(lane *downstreamLane) {
-	attempt := 0
-	for c.ctx.Err() == nil {
-		if c.getDownstreamConn(lane) != nil {
-			select {
-			case <-c.ctx.Done():
-				return
-			case <-lane.reconnect:
-				continue
-			}
+		logx.Infof("Connected %s lane %d to %s (cc=%s)", role, id, conn.RemoteAddr(), conn.Congestion())
+		if role == wire.RoleDownstream && int(ack.Lanes) > 0 {
+			c.ensureDownLanes(int(ack.Lanes))
 		}
-
-		log.Printf("[INFO] Connecting downstream lane %d to %s", lane.id, c.config.ServerDownstream)
-		conn, err := c.dialTCP(c.config.ServerDownstream, tcpopt.DirectionDownstream)
-		if err != nil {
-			delay := c.reconnectDelay(attempt)
-			attempt++
-			log.Printf("[ERROR] Failed to connect downstream lane %d: %v; retrying in %v", lane.id, err, delay)
-			if !c.waitReconnectDelay(delay, lane.reconnect) {
-				return
-			}
+		err = c.runLane(role, conn)
+		if c.ctx.Err() != nil {
+			return
+		}
+		logx.Warnf("%s lane %d disconnected: %s", role, id, tunnel.Describe(err))
+		if time.Since(started) > 5*time.Second {
+			attempt = 0 // 连接曾稳定工作，立即重连
 			continue
 		}
-
-		attempt = 0
-		lane.mu.Lock()
-		lane.conn = conn
-		lane.mu.Unlock()
-		c.drainReconnect(lane.reconnect)
-		log.Printf("[INFO] Connected downstream lane %d to %s", lane.id, c.config.ServerDownstream)
-
-		c.registerAllSessionsForLane(lane)
-		c.handleDownstream(lane, conn)
+		if !c.sleep(c.reconnectDelay(attempt)) {
+			return
+		}
+		attempt++
 	}
 }
 
-func (c *Client) dialTCP(addr string, direction tcpopt.Direction) (net.Conn, error) {
-	dialer := net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: time.Duration(config.DefaultTCPKeepAliveSeconds) * time.Second,
-	}
-	conn, err := dialer.DialContext(c.ctx, "tcp", addr)
+func (c *Client) connect(addr string, suite *crypto.Suite, role wire.Role, id int) (*lane.Conn, *wire.HelloAck, error) {
+	d := net.Dialer{Timeout: config.DialTimeout, KeepAlive: config.KeepAlive, Control: tcpopt.Control(config.SocketBuffer)}
+	nc, err := d.DialContext(c.ctx, "tcp", addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		tcpopt.WarnIfUnsupported(tcpopt.ApplyTCPConn(tcpConn), "client "+string(direction))
-		if err := tcpConn.SetKeepAlive(true); err != nil {
-			log.Printf("[WARN] Failed to enable TCP keepalive for client %s: %v", direction, err)
-		}
-		if err := tcpConn.SetKeepAlivePeriod(time.Duration(config.DefaultTCPKeepAliveSeconds) * time.Second); err != nil {
-			log.Printf("[WARN] Failed to set TCP keepalive period for client %s: %v", direction, err)
-		}
+	stop := context.AfterFunc(c.ctx, func() { nc.Close() })
+	defer stop()
+	conn, ack, err := lane.Client(nc.(*net.TCPConn), suite, wire.Hello{Role: role, Lane: uint16(id), ClientID: c.id}, c.cfg.BufferSize)
+	if err != nil {
+		nc.Close()
+		return nil, nil, err
 	}
-	return conn, nil
+	return conn, ack, nil
 }
 
-func (c *Client) getUpstreamConn(lane *upstreamLane) net.Conn {
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
-	return lane.conn
-}
-
-func (c *Client) getDownstreamConn(lane *downstreamLane) net.Conn {
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
-	return lane.conn
+func (c *Client) runLane(role wire.Role, conn *lane.Conn) error {
+	c.mu.Lock()
+	c.conns[conn] = struct{}{}
+	c.mu.Unlock()
+	if c.ctx.Err() != nil {
+		conn.Close()
+	}
+	c.connectedN[role-1].Add(1)
+	defer func() {
+		c.connectedN[role-1].Add(-1)
+		c.mu.Lock()
+		delete(c.conns, conn)
+		c.mu.Unlock()
+	}()
+	if role == wire.RoleUpstream {
+		return c.up.Run(conn)
+	}
+	return c.down.Run(conn, c.onDownstream)
 }
 
 func (c *Client) reconnectDelay(attempt int) time.Duration {
-	base := time.Duration(c.config.ReconnectInterval) * time.Second
-	if base <= 0 {
-		base = time.Second
-	}
-	maxDelay := time.Duration(c.config.ReconnectMaxInterval) * time.Second
-	if maxDelay < base {
-		maxDelay = base
-	}
-
-	delay := base
-	for i := 0; i < attempt && delay < maxDelay; i++ {
+	delay := time.Duration(c.cfg.ReconnectInterval) * time.Second
+	limit := time.Duration(c.cfg.ReconnectMaxInterval) * time.Second
+	for i := 0; i < attempt && delay < limit; i++ {
 		delay *= 2
-		if delay > maxDelay {
-			delay = maxDelay
-		}
 	}
-	if c.config.ReconnectJitterMs > 0 {
-		jitterMax := int64(c.config.ReconnectJitterMs) * int64(time.Millisecond)
-		delay += time.Duration(rand.Int63n(jitterMax + 1))
+	delay = min(delay, limit)
+	if j := c.cfg.ReconnectJitterMs; j > 0 {
+		delay += mrand.N(time.Duration(j)*time.Millisecond + 1)
 	}
 	return delay
 }
 
-func (c *Client) waitReconnectDelay(delay time.Duration, wake <-chan struct{}) bool {
-	if delay <= 0 {
-		return c.ctx.Err() == nil
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
+func (c *Client) sleep(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
 	select {
 	case <-c.ctx.Done():
 		return false
-	case <-wake:
-		return true
-	case <-timer.C:
+	case <-t.C:
 		return true
 	}
 }
 
-func (c *Client) drainReconnect(ch <-chan struct{}) {
+// ---------------------------------------------------------------- 上行：UDP -> 队列
+
+func (c *Client) readUDP() {
+	defer c.wg.Done()
+	rx := c.udp.NewRx()
+	batch := c.up.Queue.NewBatch()
+	var (
+		last           *session
+		lastFrom       netip.AddrPort
+		packets, bytes int
+	)
 	for {
-		select {
-		case <-ch:
-		default:
-			return
-		}
-	}
-}
-
-func (c *Client) notifyReconnect(ch chan<- struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
-func (c *Client) handleUDP() {
-	if c.upstreamZeroCopy {
-		c.handleUDPZeroCopy()
-		return
-	}
-
-	buf := make([]byte, c.config.MaxPacketSize)
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		default:
-		}
-
-		n, addr, err := c.udpListener.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			if !isClosedError(err) {
-				log.Printf("[ERROR] UDP read error: %v", err)
-				c.stats.AddError()
-			}
-			continue
-		}
-
-		c.stats.AddBytesReceived(uint64(n))
-		c.stats.AddPacketsReceived(1)
-
-		sess := c.getOrCreateSession(addr)
-		c.sendToUpstream(sess, buf[:n])
-	}
-}
-
-func (c *Client) handleUDPZeroCopy() {
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		default:
-		}
-
-		// 首次读取无法提前确定lane，先读入临时缓冲后按会话lane转存。
-		buf := make([]byte, c.config.MaxPacketSize)
-		n, addr, err := c.udpListener.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			if !isClosedError(err) {
-				log.Printf("[ERROR] UDP read error: %v", err)
-				c.stats.AddError()
-			}
-			continue
-		}
-
-		c.stats.AddBytesReceived(uint64(n))
-		c.stats.AddPacketsReceived(1)
-
-		sess := c.getOrCreateSession(addr)
-		sequenceID := sess.NextSequenceID()
-		lane := c.selectUpstreamLane(sess.GetSessionID(), sequenceID)
-		packet := lane.ring.acquire()
-		if packet == nil {
-			return
-		}
-		header := protocol.NewDataPacket(sess.GetSessionID(), sequenceID, uint32(n))
-		header.MarshalTo(packet.buf[:protocol.HeaderSize])
-		copy(packet.buf[protocol.HeaderSize:], buf[:n])
-		packet.data = packet.buf[:protocol.HeaderSize+n]
-		if !lane.ring.submit(packet) {
-			lane.ring.discard(packet)
-			return
-		}
-	}
-}
-
-func (c *Client) getOrCreateSession(addr netip.AddrPort) *session.UDPSession {
-	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-	sessionKey := addr
-	if v, ok := c.sessions.Load(sessionKey); ok {
-		sess := v.(*session.UDPSession)
-		sess.UpdateLastActive()
-		return sess
-	}
-
-	sessionID := atomic.AddUint32(&c.sessionCounter, 1)
-	sess := session.NewUDPSessionAddrPort(sessionID, c.udpListener, addr)
-	c.sessions.Store(sessionKey, sess)
-	c.sessionsByID.Store(sessionID, sess)
-	c.stats.AddActiveSession()
-	log.Printf("[INFO] New UDP session %d from %s", sessionID, addr)
-	c.registerSessionOnLane(sess.GetSessionID())
-	return sess
-}
-
-func (c *Client) registerAllSessionsForLane(lane *downstreamLane) {
-	var ids []uint32
-	c.sessionsByID.Range(func(key, value interface{}) bool {
-		sid := key.(uint32)
-		if c.downstreamLaneForSession(sid).id == lane.id {
-			ids = append(ids, sid)
-		}
-		return true
-	})
-	if len(ids) == 0 {
-		return
-	}
-	slices.Sort(ids)
-	c.sendLaneControl(lane, protocol.ControlSubtypeLaneRegister, ids)
-}
-
-func (c *Client) registerSessionOnLane(sessionID uint32) {
-	lane := c.downstreamLaneForSession(sessionID)
-	select {
-	case lane.registerCh <- sessionID:
-	default:
-		// 队列满时由心跳兜底重新全量注册。
-	}
-}
-
-func (c *Client) sendToUpstream(sess *session.UDPSession, data []byte) {
-	encryptedData, err := c.upstreamCipher.Encrypt(data)
-	if err != nil {
-		log.Printf("[ERROR] Failed to encrypt upstream data: %v", err)
-		c.stats.AddError()
-		return
-	}
-
-	sequenceID := sess.NextSequenceID()
-	header := protocol.NewDataPacket(sess.GetSessionID(), sequenceID, uint32(len(encryptedData)))
-	packetLen := protocol.HeaderSize + len(encryptedData)
-	lane := c.selectUpstreamLane(sess.GetSessionID(), sequenceID)
-	packet := lane.ring.acquire()
-	if packet == nil {
-		return
-	}
-	if packetLen > len(packet.buf) {
-		log.Printf("[ERROR] Upstream packet too large: %d > %d", packetLen, len(packet.buf))
-		c.stats.AddError()
-		lane.ring.discard(packet)
-		return
-	}
-	header.MarshalTo(packet.buf[:protocol.HeaderSize])
-	copy(packet.buf[protocol.HeaderSize:], encryptedData)
-	packet.data = packet.buf[:packetLen]
-	if !lane.ring.submit(packet) {
-		lane.ring.discard(packet)
-	}
-}
-
-func (c *Client) adaptiveUpstreamDelay(lane *upstreamLane) time.Duration {
-	if c.upstreamBatchMaxDelay <= 0 {
-		return 0
-	}
-	pending := lane.ring.inflight()
-	switch {
-	case pending >= c.upstreamBatchMaxPackets:
-		return 0
-	case pending >= c.upstreamBatchMaxPackets/2:
-		return c.upstreamBatchMaxDelay / 4
-	case pending >= c.upstreamBatchMaxPackets/4:
-		return c.upstreamBatchMaxDelay / 2
-	default:
-		return c.upstreamBatchMaxDelay
-	}
-}
-
-func (c *Client) handleUpstreamWrites(lane *upstreamLane) {
-	batch := make([]*upstreamPacket, 0, c.upstreamBatchMaxPackets)
-	writev := make([][]byte, 0, c.upstreamBatchMaxPackets)
-	batchBytes := 0
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		writev = writev[:0]
-		for _, packet := range batch {
-			writev = append(writev, packet.data)
-		}
-		c.writeUpstreamBatch(lane, writev, len(batch))
-		for _, packet := range batch {
-			lane.ring.release(packet)
-		}
-		batch = batch[:0]
-		batchBytes = 0
-	}
-
-	for {
-		packet := lane.ring.pop()
-		if packet == nil {
-			return
-		}
-		batch = append(batch, packet)
-		batchBytes += len(packet.data)
-
-		delay := c.adaptiveUpstreamDelay(lane)
-		if len(batch) < c.upstreamBatchMaxPackets && batchBytes < c.upstreamBatchMaxBytes && delay > 0 {
-			t := time.NewTimer(delay)
-			select {
-			case <-c.ctx.Done():
-				t.Stop()
-				flush()
+		now := time.Now().UnixNano()
+		packets, bytes = 0, 0
+		_, err := rx.Read(func(p []byte, from netip.AddrPort) {
+			packets++
+			bytes += len(p)
+			if len(p) > c.cfg.MaxPacketSize {
+				c.stats.Errors.Add(1)
+				c.oversize.Warnf("Dropped %d-byte UDP packet from %s: exceeds max_packet_size=%d", len(p), from, c.cfg.MaxPacketSize)
 				return
-			case <-t.C:
 			}
-		}
-
-		for len(batch) < c.upstreamBatchMaxPackets && batchBytes < c.upstreamBatchMaxBytes {
-			packet = lane.ring.tryPop()
-			if packet == nil {
-				break
+			if last == nil || from != lastFrom || last.dead.Load() {
+				last, lastFrom = c.sessionFor(from), from
 			}
-			batch = append(batch, packet)
-			batchBytes += len(packet.data)
+			batch.Add(last.flow, p)
+			last.last.Store(now)
+		})
+		batch.Commit()
+		if packets > 0 {
+			c.stats.Received(packets, bytes)
 		}
-		flush()
-	}
-}
-
-func (c *Client) writeUpstreamBatch(lane *upstreamLane, batch [][]byte, packetCount int) {
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
-
-	if lane.conn == nil {
-		c.stats.AddError()
-		return
-	}
-
-	buffers := net.Buffers(batch)
-	written, err := buffers.WriteTo(lane.conn)
-	if written > 0 {
-		c.stats.AddBytesSent(uint64(written))
-	}
-	if err != nil {
-		log.Printf("[ERROR] Upstream lane %d write error: %v", lane.id, err)
-		c.stats.AddError()
-		lane.conn.Close()
-		lane.conn = nil
-		c.notifyReconnect(lane.reconnect)
-		return
-	}
-	c.stats.AddPacketsSent(uint64(packetCount))
-}
-
-func (c *Client) handleDownstream(lane *downstreamLane, conn net.Conn) {
-	defer func() {
-		conn.Close()
-		lane.mu.Lock()
-		if lane.conn == conn {
-			lane.conn = nil
-		}
-		lane.mu.Unlock()
-		c.notifyReconnect(lane.reconnect)
-	}()
-
-	done := make(chan struct{})
-	defer close(done)
-
-	go c.downstreamControlLoop(lane, conn, done)
-
-	buf := make([]byte, c.config.BufferSize)
-	readBuf := protocol.NewStreamBuffer(c.config.BufferSize, c.config.MaxPacketSize+c.downstreamCipher.Overhead()+2048)
-
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		default:
-		}
-
-		n, err := conn.Read(buf)
 		if err != nil {
-			if !isTimeoutError(err) && !isClosedError(err) {
-				log.Printf("[ERROR] Downstream lane %d read error: %v", lane.id, err)
-				c.stats.AddError()
+			if c.ctx.Err() != nil || udpio.IsClosed(err) {
+				return
 			}
-			return
-		}
-
-		readBuf.Write(buf[:n])
-		c.stats.AddBytesReceived(uint64(n))
-
-		for {
-			frame, ok, err := readBuf.NextRef()
-			if err != nil {
-				log.Printf("[ERROR] Invalid downstream packet on lane %d: %v", lane.id, err)
-				readBuf.Reset()
-				break
-			}
-			if !ok {
-				break
-			}
-			if frame.Header.Type == protocol.PacketTypeControl {
-				continue
-			}
-			c.handleDownstreamPacket(&frame.Header, frame.Payload)
+			c.stats.Errors.Add(1)
+			c.readErrs.Warnf("UDP read error: %v", err)
+			time.Sleep(time.Millisecond) // 避免持续性错误造成空转
 		}
 	}
 }
 
-func (c *Client) downstreamControlLoop(lane *downstreamLane, conn net.Conn, done <-chan struct{}) {
-	if c.downstreamHeartbeat <= 0 {
-		c.downstreamHeartbeat = time.Second
+func (c *Client) sessionFor(addr netip.AddrPort) *session {
+	c.mu.RLock()
+	s := c.byAddr[addr]
+	c.mu.RUnlock()
+	if s != nil {
+		return s
 	}
-	heartbeatTicker := time.NewTicker(c.downstreamHeartbeat)
-	defer heartbeatTicker.Stop()
-	flushTicker := time.NewTicker(100 * time.Millisecond)
-	defer flushTicker.Stop()
-
-	pending := make(map[uint32]struct{})
-	flushPending := func() {
-		if len(pending) == 0 {
-			return
-		}
-		ids := make([]uint32, 0, len(pending))
-		for sid := range pending {
-			ids = append(ids, sid)
-		}
-		clear(pending)
-		slices.Sort(ids)
-		c.sendLaneControl(lane, protocol.ControlSubtypeLaneRegister, ids)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s = c.byAddr[addr]; s != nil {
+		return s
 	}
+	c.nextID++
+	s = &session{id: c.nextID, addr: addr, flow: txq.NewFlow(c.nextID)}
+	s.last.Store(time.Now().UnixNano())
+	tx := c.udp.NewTx()
+	s.rx = reorder.New(func(pkts [][]byte) { c.deliver(s, tx, pkts) }, &c.down.Hold, &c.down.Stats)
+	c.byAddr[addr], c.byID[s.id] = s, s
+	c.stats.ActiveSessions.Add(1)
+	logx.Infof("New UDP session %d from %s", s.id, addr)
+	return s
+}
 
-	c.sendLaneControl(lane, protocol.ControlSubtypeHello, nil)
+// ---------------------------------------------------------------- 下行：lane -> UDP
 
+func (c *Client) onDownstream(kind wire.Kind, id uint32, items []reorder.Item) {
+	c.mu.RLock()
+	s := c.byID[id]
+	c.mu.RUnlock()
+	if s == nil {
+		for i := range items {
+			items[i].Ref.Release()
+		}
+		return
+	}
+	if kind == wire.KindExpress {
+		s.rx.PushExpress(items)
+	} else {
+		s.rx.Push(items)
+	}
+}
+
+func (c *Client) deliver(s *session, tx *udpio.Tx, pkts [][]byte) {
+	n, err := tx.Send(pkts, s.addr)
+	bytes := 0
+	for _, p := range pkts {
+		bytes += len(p)
+	}
+	c.stats.Sent(n, bytes)
+	if err != nil && !udpio.IsClosed(err) {
+		c.stats.Errors.Add(uint64(len(pkts) - n))
+		c.writeErrs.Warnf("UDP write to %s failed: %v", s.addr, err)
+	}
+	s.last.Store(time.Now().UnixNano())
+}
+
+// ---------------------------------------------------------------- 周期任务
+
+func (c *Client) housekeeping() {
+	defer c.wg.Done()
+	cleanup := time.NewTicker(config.CleanupInterval)
+	defer cleanup.Stop()
+	report := time.NewTicker(config.StatsInterval)
+	defer report.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
-		case <-done:
-			return
-		case sid := <-lane.registerCh:
-			pending[sid] = struct{}{}
-		case <-flushTicker.C:
-			flushPending()
-		case <-heartbeatTicker.C:
-			flushPending()
-			c.sendLaneControl(lane, protocol.ControlSubtypeLaneHeartbeat, nil)
+		case <-cleanup.C:
+			c.expireSessions()
+		case <-report.C:
+			c.logStats()
 		}
 	}
 }
 
-func (c *Client) sendLaneControl(lane *downstreamLane, subtype uint8, sessionIDs []uint32) {
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
-	if lane.conn == nil {
-		return
-	}
-
-	ctrl := &protocol.LaneControlPayload{
-		Subtype:    subtype,
-		LaneID:     uint16(lane.id),
-		LaneCount:  uint16(len(c.downstreamLanes)),
-		SessionIDs: sessionIDs,
-	}
-	header, payload, err := protocol.NewControlPacketPayload(0, ctrl)
-	if err != nil {
-		log.Printf("[ERROR] Build lane control failed lane=%d subtype=%d: %v", lane.id, subtype, err)
-		c.stats.AddError()
-		return
-	}
-	frame := make([]byte, protocol.HeaderSize+len(payload))
-	header.MarshalTo(frame[:protocol.HeaderSize])
-	copy(frame[protocol.HeaderSize:], payload)
-
-	if _, err := lane.conn.Write(frame); err != nil {
-		log.Printf("[ERROR] Downstream lane %d control write error: %v", lane.id, err)
-		c.stats.AddError()
-		lane.conn.Close()
-		lane.conn = nil
-		c.notifyReconnect(lane.reconnect)
-	}
-}
-
-func (c *Client) handleDownstreamPacket(header *protocol.PacketHeader, data []byte) {
-	if header.Type == protocol.PacketTypeHeartbeat {
-		return
-	}
-
-	decryptedData, err := c.downstreamCipher.Decrypt(data)
-	if err != nil {
-		log.Printf("[ERROR] Failed to decrypt downstream data: %v", err)
-		c.stats.AddError()
-		return
-	}
-
-	value, ok := c.sessionsByID.Load(header.SessionID)
-	if !ok {
-		log.Printf("[WARN] Session %d not found for downstream packet", header.SessionID)
-		return
-	}
-	targetSession := value.(*session.UDPSession)
-
-	if _, err := c.udpListener.WriteToUDPAddrPort(decryptedData, targetSession.GetRemoteAddrPort()); err != nil {
-		log.Printf("[ERROR] UDP write error: %v", err)
-		c.stats.AddError()
-		return
-	}
-
-	c.stats.AddBytesSent(uint64(len(decryptedData)))
-	c.stats.AddPacketsSent(1)
-	targetSession.UpdateLastActive()
-}
-
-func (c *Client) cleanupSessions() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-ticker.C:
-			timeout := time.Duration(c.config.SessionTimeout) * time.Second
-			var expiredKeys []interface{}
-
-			c.sessions.Range(func(key, value interface{}) bool {
-				sess := value.(*session.UDPSession)
-				if sess.IsExpired(timeout) {
-					expiredKeys = append(expiredKeys, key)
-				}
-				return true
-			})
-
-			for _, key := range expiredKeys {
-				if v, ok := c.sessions.LoadAndDelete(key); ok {
-					sess := v.(*session.UDPSession)
-					c.sessionsByID.Delete(sess.GetSessionID())
-					log.Printf("[INFO] Cleaning up expired session %d", sess.GetSessionID())
-					c.stats.RemoveActiveSession()
-				}
-			}
+func (c *Client) expireSessions() {
+	deadline := time.Now().Add(-time.Duration(c.cfg.SessionTimeout) * time.Second).UnixNano()
+	var expired []*session
+	c.mu.Lock()
+	for id, s := range c.byID {
+		if s.last.Load() < deadline {
+			s.dead.Store(true)
+			delete(c.byID, id)
+			delete(c.byAddr, s.addr)
+			expired = append(expired, s)
 		}
 	}
-}
-
-func (c *Client) printStats() {
-	ticker := time.NewTicker(60 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-ticker.C:
-			summary := c.stats.GetSummary()
-			log.Printf("[STATS] Sessions: %d, Sent: %d bytes/%d packets, Received: %d bytes/%d packets, Errors: %d, Uptime: %v",
-				summary.ActiveSessions,
-				summary.BytesSent, summary.PacketsSent,
-				summary.BytesReceived, summary.PacketsReceived,
-				summary.Errors, summary.Uptime)
-		}
+	c.mu.Unlock()
+	for _, s := range expired {
+		c.up.Queue.CloseFlow(s.flow)
+		s.rx.Close()
+		c.stats.ActiveSessions.Add(-1)
+		logx.Infof("Cleaning up expired session %d", s.id)
 	}
 }
 
-func isClosedError(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, net.ErrClosed) ||
-		strings.Contains(err.Error(), "use of closed network connection") ||
-		strings.Contains(err.Error(), "connection reset by peer")
-}
-
-func isTimeoutError(err error) bool {
-	if netErr, ok := err.(net.Error); ok {
-		return netErr.Timeout()
-	}
-	return false
+func (c *Client) logStats() {
+	st := c.stats
+	rtt, retrans, segs := c.up.Snapshot()
+	logx.Infof("[STATS] Client - Sessions: %d, Lanes: %d up/%d down, Sent: %d bytes/%d packets, Received: %d bytes/%d packets, Errors: %d, Uptime: %v",
+		st.ActiveSessions.Load(), c.connectedN[0].Load(), c.connectedN[1].Load(),
+		st.BytesSent.Load(), st.PacketsSent.Load(), st.BytesReceived.Load(), st.PacketsReceived.Load(), st.Errors.Load(), st.Uptime())
+	logx.Infof("[STATS] Client - Upstream: rtt=%v retrans=%d/%d aqm_drop=%d dup=%d; Downstream: hold=%v dedup=%d late=%d skipped=%d",
+		rtt.Round(100*time.Microsecond), retrans, segs, c.up.Queue.Stats.Dropped.Load(), c.up.Queue.Stats.Duplicated.Load(),
+		time.Duration(c.down.Hold.Load()).Round(time.Millisecond), c.down.Stats.Duplicates.Load(), c.down.Stats.Late.Load(), c.down.Stats.Skipped.Load())
 }

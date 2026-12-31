@@ -1,53 +1,27 @@
+// Package tcpopt 集中管理外层 TCP 套接字的内核参数。
 package tcpopt
 
-import (
-	"fmt"
-	"log"
-	"net"
+import "time"
 
-	"t2d/internal/config"
-)
-
-type Direction string
+// Info 是调度所需的 TCP 状态子集。
+type Info struct {
+	RTT          time.Duration
+	MinRTT       time.Duration
+	PacingRate   uint64 // 字节/秒，0 表示未知
+	DeliveryRate uint64 // 字节/秒
+	Delivered    uint64 // 累计送达段数（含 SACK，不受丢包空洞影响）
+	Retrans      uint64 // 累计重传段数
+	Segments     uint64 // 累计发送数据段数
+	MSS          int    // 每段载荷字节数
+	Room         int    // 拥塞窗口剩余空间（字节，已扣除内核中未发送的数据）；可能为负
+}
 
 const (
-	DirectionUpstream   Direction = "upstream"
-	DirectionDownstream Direction = "downstream"
+	// userTimeout：数据发出后超过该时间仍未被确认即判定连接已死，由上层重连。
+	userTimeout = 15 * time.Second
+	// rtoMax 限制外层 RTO 的指数退避（Linux 6.15+）。默认上限 120s，
+	// 链路短暂中断恢复后连接可能仍要空等很久，这是 TCP-in-TCP 长时间“假死”的主因之一。
+	rtoMax = time.Second
+	// preferredCC 是外层首选拥塞控制：不把随机丢包当作拥塞信号。
+	preferredCC = "bbr"
 )
-
-type fdConn interface {
-	SetReadBuffer(int) error
-	SetWriteBuffer(int) error
-}
-
-func ApplyTCPConn(conn *net.TCPConn) error {
-	if conn == nil {
-		return nil
-	}
-	if err := conn.SetReadBuffer(config.DefaultTCPBuffer); err != nil {
-		return fmt.Errorf("set tcp read buffer: %w", err)
-	}
-	if err := conn.SetWriteBuffer(config.DefaultTCPBuffer); err != nil {
-		return fmt.Errorf("set tcp write buffer: %w", err)
-	}
-	return nil
-}
-
-func ApplyGnetConn(conn fdConn) error {
-	if conn == nil {
-		return nil
-	}
-	if err := conn.SetReadBuffer(config.DefaultTCPBuffer); err != nil {
-		return fmt.Errorf("set tcp read buffer: %w", err)
-	}
-	if err := conn.SetWriteBuffer(config.DefaultTCPBuffer); err != nil {
-		return fmt.Errorf("set tcp write buffer: %w", err)
-	}
-	return nil
-}
-
-func WarnIfUnsupported(err error, context string) {
-	if err != nil {
-		log.Printf("[WARN] TCP option setup skipped for %s: %v", context, err)
-	}
-}
