@@ -203,6 +203,7 @@ func (c *Client) maintainLane(role wire.Role, id int) {
 
 func (c *Client) connect(addr string, suite *crypto.Suite, role wire.Role, id int) (*lane.Conn, *wire.HelloAck, error) {
 	d := net.Dialer{Timeout: config.DialTimeout, KeepAlive: config.KeepAlive, Control: tcpopt.Control(config.SocketBuffer)}
+	d.SetMultipathTCP(false)
 	nc, err := d.DialContext(c.ctx, "tcp", addr)
 	if err != nil {
 		return nil, nil, err

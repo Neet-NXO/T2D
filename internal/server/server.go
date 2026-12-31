@@ -105,6 +105,8 @@ func (s *Server) Start() error {
 		addr string
 	}{{wire.RoleUpstream, s.cfg.UpstreamPort}, {wire.RoleDownstream, s.cfg.DownstreamPort}} {
 		lc := net.ListenConfig{Control: tcpopt.Control(config.SocketBuffer), KeepAlive: config.KeepAlive}
+		// Go 1.24+ 的监听套接字默认使用 MPTCP，上面设置的多数 TCP 选项在其上不生效，也不会传给接受的连接。
+		lc.SetMultipathTCP(false)
 		ln, err := lc.Listen(s.ctx, "tcp", l.addr)
 		if err != nil {
 			_ = s.Stop()
@@ -182,6 +184,7 @@ func (s *Server) accept(ln net.Listener, role wire.Role) {
 }
 
 func (s *Server) serve(nc *net.TCPConn, role wire.Role) {
+	tcpopt.Apply(nc)
 	select {
 	case s.hsSlots <- struct{}{}:
 	default:

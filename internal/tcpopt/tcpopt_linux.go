@@ -27,12 +27,23 @@ func Control(buffer int) func(network, address string, c syscall.RawConn) error 
 			s := int(fd)
 			_ = unix.SetsockoptInt(s, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, buffer)
 			_ = unix.SetsockoptInt(s, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, buffer)
-			_ = unix.SetsockoptString(s, unix.IPPROTO_TCP, unix.TCP_CONGESTION, preferredCC)
-			_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
-			_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(userTimeout/time.Millisecond))
-			_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, unix.TCP_THIN_LINEAR_TIMEOUTS, 1)
-			_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, tcpRTOMaxMs, int(rtoMax/time.Millisecond))
+			setTCP(s)
 		})
+	}
+}
+
+func setTCP(s int) {
+	_ = unix.SetsockoptString(s, unix.IPPROTO_TCP, unix.TCP_CONGESTION, preferredCC)
+	_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+	_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(userTimeout/time.Millisecond))
+	_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, unix.TCP_THIN_LINEAR_TIMEOUTS, 1)
+	_ = unix.SetsockoptInt(s, unix.IPPROTO_TCP, tcpRTOMaxMs, int(rtoMax/time.Millisecond))
+}
+
+// Apply 对已建立的连接再次设置 TCP 选项，不依赖从监听套接字继承。
+func Apply(c syscall.Conn) {
+	if rc, err := c.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) { setTCP(int(fd)) })
 	}
 }
 

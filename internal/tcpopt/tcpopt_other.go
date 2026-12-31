@@ -10,6 +10,9 @@ import (
 // Control 在非 Linux 平台上不做任何设置。
 func Control(int) func(network, address string, c syscall.RawConn) error { return nil }
 
+// Apply 在非 Linux 平台上无操作。
+func Apply(syscall.Conn) {}
+
 // Congestion 返回空串：未知。
 func Congestion(syscall.RawConn) string { return "" }
 

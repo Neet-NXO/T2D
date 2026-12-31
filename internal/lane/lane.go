@@ -655,7 +655,7 @@ func (c *Conn) PingLoop() error {
 		case <-done:
 			return net.ErrClosed
 		case now := <-t.C:
-			if !c.rx.active.Load() && now.Sub(c.lastPing) < idlePing {
+			if !c.rx.active.Load() && now.Sub(c.lastPing) < idlePing-busyPing/2 {
 				continue
 			}
 			c.lastPing = now
