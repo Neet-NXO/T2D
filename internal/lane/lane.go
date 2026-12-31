@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -39,10 +40,11 @@ const (
 	maxQuantum   = 128 << 10
 	unsentWindow = 8 * time.Millisecond // 内核中允许积压的未发送数据（按发送速率折算）
 
-	wanRTT     = 2 * time.Millisecond // RTT 高于此值才值得为拥塞窗口余量做额外检查
-	roomPoll   = time.Millisecond
-	relaxTime  = 4 * time.Millisecond // 旁路正常时按序路径的读取间隔
-	gatherTime = 3 * time.Millisecond // 分片模式下的最长聚批时间
+	wanRTT      = 2 * time.Millisecond // RTT 高于此值才值得为拥塞窗口余量做额外检查
+	minRoomPoll = time.Millisecond     // 拥塞窗口已满时的重查间隔，按 RTT/32 缩放
+	maxRoomPoll = 4 * time.Millisecond
+	relaxTime   = 4 * time.Millisecond // 旁路正常时按序路径的读取间隔
+	gatherTime  = 3 * time.Millisecond // 分片模式下的最长聚批时间
 )
 
 // ErrLegacyPeer 表示对端运行的是旧版协议。
@@ -61,12 +63,14 @@ type Conn struct {
 	r, w int
 	wbuf []byte
 
-	quantum  int
-	unsent   int
-	pace     uint64
-	lastTune time.Time
-	lastPing time.Time
-	info     tcpopt.Info
+	quantum int
+	unsent  int
+	pace    uint64
+	// probesRTT 表示该连接使用 BBR，会周期性地把拥塞窗口压到最低。
+	probesRTT bool
+	lastTune  time.Time
+	lastPing  time.Time
+	info      tcpopt.Info
 
 	closeOnce sync.Once
 	closeMu   sync.Mutex
@@ -485,9 +489,11 @@ type PathFunc func(prev, cur tcpopt.Info) Advice
 // 套接字“可写”只说明内核缓冲有空位，不代表数据能立刻发出。BBR 每 10 秒会进入 ProbeRTT，
 // 把拥塞窗口压到 4 个包并持续 200ms 以上；若此时仍取走数据，这些包就会卡在这条 lane 上，
 // 连带整个会话一起等待。先看余量，就能让其它 lane 接手。
+//
+// 只对 BBR 这样做：CUBIC 没有 ProbeRTT，而且只有窗口被真正用满时才会增窗，留出余量反而使它无法成长。
 func (c *Conn) waitRoom(report PathFunc) (int, error) {
 	for {
-		if c.info.RTT < wanRTT && c.info.RTT > 0 {
+		if !c.probesRTT || c.info.RTT < wanRTT && c.info.RTT > 0 {
 			c.tune(time.Now(), report)
 			return c.quantum, nil
 		}
@@ -499,7 +505,7 @@ func (c *Conn) waitRoom(report PathFunc) (int, error) {
 		if info.Room >= min(c.quantum, 4*info.MSS) {
 			return min(c.quantum, info.Room), nil
 		}
-		time.Sleep(roomPoll)
+		time.Sleep(min(max(info.RTT/32, minRoomPoll), maxRoomPoll))
 		if err := tcpopt.WaitWritable(c.rc); err != nil {
 			return 0, err
 		}
@@ -563,6 +569,11 @@ func (c *Conn) WriteLoop(q *txq.Queue, report PathFunc) error {
 	slot := q.Attach()
 	defer q.Detach(slot)
 	c.addOnClose(func() { q.Detach(slot) })
+	c.probesRTT = strings.HasPrefix(c.Congestion(), "bbr")
+	if !c.probesRTT {
+		// 基于丢包的拥塞控制在有损链路上受限于拥塞窗口，冗余只会挤占本就不够的窗口。
+		c.tx.peerEarly = false
+	}
 	var guard stallGuard
 	guard.init(c, q, slot)
 	defer guard.stop()

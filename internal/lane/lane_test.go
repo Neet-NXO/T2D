@@ -49,6 +49,8 @@ func suite(t testing.TB, typ crypto.CipherType, password string) *crypto.Suite {
 func handshake(t testing.TB, cs, ss *crypto.Suite, role wire.Role) (cl, sv *Conn, cerr, serr error) {
 	t.Helper()
 	a, b := tcpPair(t)
+	tcpopt.Apply(a)
+	tcpopt.Apply(b)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -193,10 +195,10 @@ func TestDataSurvivesModeSwitching(t *testing.T) {
 			}
 			seen, passed, _ := sv.rx.dec.Counters()
 			t.Logf("early shards=%d blocks=%d", seen, passed)
-			if passed == 0 {
+			if passed == 0 && tcpopt.LossTolerant() && sniff.Supported() {
 				t.Fatal("shard mode never engaged")
 			}
-			if sniff.Supported() && seen == 0 {
+			if passed > 0 && seen == 0 {
 				t.Fatal("early path saw nothing")
 			}
 			q.Close()

@@ -262,3 +262,126 @@ def wg_test(bindir, binary, link, outer_cc, inner_cc, reverse=True, dur=15, cryp
         r["rss_mb"] = e.rss()
         r["t2d_stats"] = e.t2d_stats()
         return r
+
+
+def idle_test(bindir, binary, dur=20):
+    """建立会话后空闲时的 CPU 占用（单核百分比，两端合计）。"""
+    with Env(bindir, None) as e:
+        e.spawn([f"{bindir}/udpbench", "server", "-listen", "127.0.0.1:51820"], SRV, "ub")
+        e.start_t2d(binary, "aes-128-gcm")
+        e.ns(CLI, [f"{bindir}/udpbench", "client", "-to", "127.0.0.1:51820", "-dir", "up", "-mbps", "1", "-dur", "1s"])
+        time.sleep(1)
+        u0 = sum(e.usage())
+        time.sleep(dur)
+        return {"idle_cpu_pct": 100 * (sum(e.usage()) - u0) / dur, "rss_mb": e.rss()}
+
+
+def outage_test(bindir, binary, secs):
+    """链路完全中断 secs 秒；返回恢复后业务重新连通所需的时间。"""
+    link = dict(rate=100, delay="40ms", loss=0, outage_at="11s", outage_for=f"{secs}s")
+    with Env(bindir, link) as e:
+        e.spawn([f"{bindir}/udpbench", "server", "-listen", "127.0.0.1:51820"], SRV, "ub")
+        e.start_t2d(binary, "aes-128-gcm")
+        r = json.loads(e.ns(CLI, [f"{bindir}/udpbench", "client", "-to", "127.0.0.1:51820", "-dir", "echo", "-size", "120",
+                                  "-pps", "50", "-dur", f"{secs + 25}s"], timeout=secs + 90))
+        # 中断期间发出的包若被缓存到恢复后才送达，其最大时延 = 中断时长 + 恢复耗时；若被丢弃则由丢包时长推出
+        lost_s = (r["sent"] - r["received"]) / 50
+        r["recover_s"] = max(r["lat_max_ms"] / 1000, lost_s) - secs
+        return r
+
+
+# ------------------------------------------------------------------ 套件
+
+INNER = ("cubic", "bbr")
+
+
+def suites(bindir, bins, reps):
+    """生成 (套件, 场景, 变体, 次数, 函数)。变体 direct 为不经过 T2D 的裸 WireGuard/UDP。"""
+    new, old = bins["new"], bins.get("old")
+    wan = lambda loss, rate=200, delay="40ms", **k: dict(rate=rate, delay=delay, loss=loss, queue=100, **k)
+    variants = [("direct", None, "cubic", {}), ("new", new, "cubic", {})]
+    if old:
+        variants[1:1] = [("old", old, "cubic", {}), ("old+bbr", old, "bbr", {})]
+    core = [v for v in variants if v[0] != "old"]
+
+    def wg(suite, scene, link, vs, n=reps, **kw):
+        for inner in INNER:
+            for name, b, cc, env in vs:
+                yield suite, f"{scene}|{inner}", name, n, (lambda b=b, cc=cc, env=env, inner=inner: wg_test(bindir, b, link, cc, inner, dur=12, **kw, **env))
+
+    both = [("new", new)] + ([("old", old)] if old else [])
+    for c in ("none", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "xchacha20-poly1305"):
+        for d in ("up", "down"):
+            for n, b in both:
+                yield "forward", f"{c}|{d}|1420", n, 1, lambda b=b, c=c, d=d: udp_test(bindir, b, c, d, dur=6)
+    for d in ("up", "down"):
+        for n, b in both:
+            yield "forward", f"none|{d}|128", n, 1, lambda b=b, d=d: udp_test(bindir, b, "none", d, size=128, dur=6)
+            yield "steady", f"aes-128-gcm|{d}|1Gbps", n, 1, lambda b=b, d=d: udp_test(bindir, b, "aes-128-gcm", d, mbps=1000, dur=8)
+    for n, b in both:
+        yield "idle", "idle", n, 1, lambda b=b: idle_test(bindir, b)
+        for s in (3, 10, 30):
+            yield "outage", f"{s}s", n, 1, lambda b=b, s=s: outage_test(bindir, b, s)
+    for loss in (0, 1, 5):
+        for n, b, cc, _ in variants:
+            yield "latency", f"120B@60pps|{loss}%", n, 1, lambda b=b, cc=cc, loss=loss: echo_test(bindir, b, wan(loss, 100), cc)
+    for loss in (0, 0.1, 1, 3, 10):
+        yield from wg("loss", f"{loss}%", wan(loss), variants)
+    if old:
+        tuned = [("old+bbr+32M", old, "bbr", {"mem_max": 32 << 20})]
+        for loss in (0, 1):
+            yield from wg("loss", f"{loss}%", wan(loss), tuned)
+    for d, rtt in (("10ms", 20), ("100ms", 200)):
+        yield from wg("rtt", f"{rtt}ms", wan(1, delay=d), core)
+    yield from wg("burst", "50M 60ms 2% burst4 jitter10", wan(2, 50, "30ms", burst=4, jitter="10ms"), core)
+    yield from wg("upload", "1%", wan(1), core, reverse=False)
+    yield from wg("parallel", "8 flows 1%", wan(1), core, parallel=8)
+    for loss in (0, 1):
+        yield from wg("bufferbloat", f"{loss}%", wan(loss, 100), core, n=2, probe=True)
+    caps = ("net_admin", "net_raw")
+    yield from wg("degraded", "1%", wan(1), [
+        ("no NET_RAW", new, "cubic", {"drop_caps": ("net_raw",)}),
+        ("no caps", new, "cubic", {"drop_caps": caps}),
+        ("no caps, no BBR", new, "cubic", {"drop_caps": caps, "allowed_cc": "reno cubic"})])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--t2d", action="append", required=True, metavar="new=PATH|old=PATH")
+    ap.add_argument("--suite", default="all", help="逗号分隔：forward,steady,idle,outage,latency,loss,rtt,burst,upload,parallel,bufferbloat,degraded")
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--bin", default=os.path.join(ROOT, "build", "bench"), help="linkem / udpbench / wireguard 所在目录，缺失时自动构建")
+    ap.add_argument("--out", default=os.path.join(ROOT, "build", "bench", "results.jsonl"))
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("需要 root")
+    os.makedirs(a.bin, exist_ok=True)
+    for tool in ("linkem", "udpbench"):
+        sh(["go", "build", "-o", f"{a.bin}/{tool}", f"./bench/{tool}"], cwd=ROOT)
+    if not os.path.exists(f"{a.bin}/wireguard"):
+        sh(["go", "install", "golang.zx2c4.com/wireguard@latest"], env={**os.environ, "GOBIN": a.bin})
+    bins = {k: os.path.abspath(v) for k, v in (x.split("=", 1) for x in a.t2d)}
+    want = None if a.suite == "all" else set(a.suite.split(","))
+    done = {}
+    if os.path.exists(a.out):  # 断点续跑
+        for l in open(a.out):
+            r = json.loads(l)
+            k = (r["suite"], r["scene"], r["variant"])
+            done[k] = done.get(k, 0) + 1
+    for suite, scene, variant, n, fn in suites(a.bin, bins, a.reps):
+        if want and suite not in want:
+            continue
+        for i in range(done.get((suite, scene, variant), 0), n):
+            try:
+                r = fn()
+            except Exception as e:  # 单项失败不影响其余测试，但必须留下记录
+                r = {"error": f"{type(e).__name__}: {e}"[:300]}
+            r.pop("series", None)
+            with open(a.out, "a") as f:
+                f.write(json.dumps({"suite": suite, "scene": scene, "variant": variant, "rep": i, **r}) + "\n")
+            show = {k: round(v, 2) for k, v in r.items() if isinstance(v, (int, float))}
+            print(f"[{suite}] {scene} / {variant} #{i}: {r.get('error') or show}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

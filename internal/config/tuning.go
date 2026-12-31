@@ -10,7 +10,7 @@ const (
 	Lanes = 4
 	// FallbackLanes 是发送端无法使用 BBR、只能依赖 CUBIC 时的连接数：
 	// CUBIC 单连接在有损链路上的吞吐与 1/sqrt(丢包率) 成正比，只能靠更多连接分摊丢包的影响。
-	FallbackLanes = 12
+	FallbackLanes = 16
 	// MaxLanes 是客户端接受的 lane 数上限。
 	MaxLanes = 16
 	// DialTimeout 是单次 TCP 建连超时。
