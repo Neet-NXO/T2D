@@ -1,6 +1,8 @@
 # T2D
 
-T2D is a `UDP in TCP` forwarder for UDP workloads (WireGuard is a common case), built on top of gnet.
+T2D is a `UDP in TCP` forwarder for UDP workloads (WireGuard is a common case), designed for lossy, high-latency Internet paths.
+
+> The wire protocol is now v2 and does not interoperate with v1: **upgrade client and server together**. Configuration files need no changes.
 
 The key point is not just encapsulation. T2D splits the data plane into two independent paths:
 - Upstream path: client UDP -> client upstream TCP -> server -> backend UDP
@@ -13,8 +15,10 @@ This gives clear control boundaries for traffic policy, encryption, and IP plann
 - Upstream/downstream split: two independent TCP paths with independent reconnect, lane handling, and control messages.
 - Directional split encryption: `upstream_crypto` and `downstream_crypto` are fully independent.
 - IPv4/IPv6 directional isolation: upstream and downstream addresses are configured separately, so each direction can use different IP families or routes.
-- Multi-lane data plane: default 4 lanes per direction, with `sessionID`-based lane mapping.
-- Session consistency: UDP sessions are bound by `sessionID`; lane mapping is maintained with control frames (`hello/register/heartbeat`).
+- Multi-lane data plane: 4 lanes per direction by default. A single session (one WireGuard interface) uses all of them; a lane only takes data when it can actually send, so a stalled lane never holds others back.
+- Loss tolerance: BBR on the outer connections; on lossy paths forward error correction is added automatically and data is read before the kernel's in-order queue releases it, removing TCP-in-TCP head-of-line blocking.
+- Low latency: queues are bounded and managed by CoDel, so inner TCP (BBR/CUBIC) sees a real congestion signal instead of seconds of buffering.
+- Session consistency: the receiver restores per-session order and removes duplicates. Sessions are scoped per client process, so one server can serve several clients.
 - Stable tuning defaults: performance-critical knobs are fixed in code to avoid unstable manual tuning.
 
 ## Implementation Characteristics
@@ -42,6 +46,18 @@ Because upstream/downstream addresses are independent, you can deploy with:
 - downstream on IPv6
 
 You can also separate by ISP, DC egress, or policy route per direction.
+
+### 4) Handling the nesting problems
+
+| Problem | Approach |
+|---|---|
+| TCP in TCP: one lost segment blocks everything behind it | On lossy paths data is cut into segment-aligned shards with parity, and segments that already arrived are read out of band and decoded immediately |
+| TCP in TCP: inner TCP never sees loss and inflates its window | Bounded queue with CoDel |
+| TCP in TCP: outer slowdown on random loss, exponential RTO backoff | BBR per connection, RTO capped at 1s |
+| TCP in UDP (TCP inside WireGuard): multi-lane reordering looks like loss | Per-session resequencing, waiting at most about 3 RTT for a gap |
+| UDP in UDP (voice/games inside WireGuard): occasional stalls | Express path for small packets, delivered on arrival, duplicated on lossy paths |
+
+See `DESIGN.md` for the rationale and `BENCHMARK.md` for measurements (both in Chinese).
 
 Note: client session keys use `netip.AddrPort` with `Unmap`, avoiding duplicate sessions caused by IPv4 vs IPv4-mapped IPv6 representation differences.
 
@@ -105,32 +121,44 @@ go build -o build/t2d ./cmd/t2d
 - Apply separate ACL/rate-limit/audit rules to upstream/downstream ports.
 - Use separate routing policies for upstream and downstream; IPv4/IPv6 split is supported by address design.
 - Avoid `none` and `xor` in production.
+- Make sure the kernel provides BBR (`modprobe tcp_bbr`). T2D enables it for its own connections only; the system default is left alone. Without BBR it falls back to 16 CUBIC lanes and logs a warning, and throughput on lossy paths drops considerably.
+- Run as root or grant `CAP_NET_ADMIN` and `CAP_NET_RAW`. T2D works without them, with reduced performance:
+  - `CAP_NET_ADMIN`: 16MB socket buffers (otherwise kernel autotuning is used).
+  - `CAP_NET_RAW`: out-of-band access to out-of-order segments (otherwise lossy paths suffer head-of-line blocking).
 - For WireGuard, set explicit `MTU = 1420`; if you have extra encapsulation (PPPoE/VLAN/IPv6), test `1380` or `1360`.
 
 ## Internal Fixed Parameters (Not User Configurable)
 
-These are fixed in code:
+Fixed in code or adjusted at runtime:
 - lane counts (up/down)
-- batch thresholds (up/down)
-- upstream queue size
-- heartbeat interval
-- upstream stripe/reorder settings
+- queue delay target and batch sizes
+- parity ratio and resequencing timeout
+- keepalive interval
 - TCP/UDP socket buffers (16MB)
-- gnet read/write buffer caps (1MB)
 
 ## Repository Layout
 
 - `cmd/t2d`: entrypoint
 - `internal/client`: client data path
 - `internal/server`: server data path
-- `internal/protocol`: packet header and control frames
+- `internal/tunnel`: per-direction sender/receiver and aggregate rate governor
+- `internal/lane`: a single outer TCP connection (handshake, send/receive loops, shards)
+- `internal/txq`: shared send queue (fair scheduling, CoDel, express path)
+- `internal/reorder`: receiver-side resequencing and de-duplication
+- `internal/fec` / `internal/sniff`: parity shards / out-of-band segment access
+- `internal/wire`: wire format
+- `internal/udpio`: batched UDP I/O (recvmmsg/sendmmsg/GSO/GRO)
+- `internal/tcpopt`: outer TCP socket options
 - `internal/crypto`: encryption implementation
-- `internal/config`: config loading and defaults
+- `internal/config`: config loading, defaults and built-in tuning
+- `bench`: load generator and link emulator
 
 ## Related Docs
 
 - `CONFIG_GUIDE_EN.md`: configuration guide
 - `CRYPTO_README_EN.md`: encryption guide and troubleshooting
+- `DESIGN.md`: data plane design (Chinese)
+- `BENCHMARK.md`: benchmarks and how to reproduce them (Chinese)
 - `README.md`: Chinese README
 
 ## License

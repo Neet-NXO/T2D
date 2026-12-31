@@ -38,7 +38,19 @@
 - `max_packet_size`
 - `log_level`
 
-## 三、重点部署策略
+## 三、可选字段说明
+
+| 字段 | 默认值 | 含义 |
+|---|---|---|
+| `reconnect_interval` | 1 | 客户端重连初始间隔（秒），失败后翻倍。服务端不主动连接，此项无作用 |
+| `reconnect_max_interval` | 30 | 客户端重连最大间隔（秒） |
+| `reconnect_jitter_ms` | 0 | 客户端重连随机抖动（毫秒） |
+| `session_timeout` | 300 | UDP 会话空闲超时（秒）；服务端也用它清理离线客户端 |
+| `buffer_size` | 65536 | 每条 lane 的 TCP 读缓冲，同时是每个方向发送队列的字节上限（内部不低于 512KB）。模板中的 4MB 适合绝大多数场景 |
+| `max_packet_size` | 65536 | 本端接受的最大 UDP 包。超过的包会被丢弃并告警，而不是截断后继续转发 |
+| `log_level` | info | `debug` / `info` / `warn` / `error` |
+
+## 四、重点部署策略
 
 ### 1) 上下行分流
 - `server_upstream` 和 `server_downstream` 必须分开配置。
@@ -53,24 +65,24 @@
 - 可将上行地址配置为 IPv4，下行地址配置为 IPv6。
 - 也可按方向分别接入不同运营商或不同策略路由。
 
-## 四、最小配置示例
+## 五、最小配置示例
 
 请直接参考仓库文件：
 - `client_config.json`
 - `server_config.json`
 
-## 五、固定内置参数（不支持用户配置）
+## 六、固定内置参数（不支持用户配置）
 
 以下参数由程序内部固定：
 - lane 数量
-- 上/下行批处理参数
-- 上行队列容量
-- 心跳间隔
-- stripe/reorder 参数
+- 队列时延目标、批处理大小
+- 冗余比例、重排等待时间
+- 保活间隔
 - TCP/UDP socket buffer
-- gnet buffer cap
 
-## 六、WireGuard 建议
+旧配置文件中残留的调优字段会被忽略，不影响启动。
+
+## 七、WireGuard 建议
 
 建议显式配置：
 ```ini
@@ -79,9 +91,15 @@ MTU = 1420
 
 如果存在 PPPoE/VLAN/IPv6 叠加，可尝试 `1380` 或 `1360`。
 
-## 七、基础排障清单
+## 八、基础排障清单
 
 - 连接不上：先检查上下行端口是否都放通。
 - 只能单向通信：优先检查 `server_downstream` / `downstream_port` 可达性。
 - 握手后掉线：检查两端同方向加密配置是否完全一致。
+- 日志出现 `handshake rejected`：两端同方向的 `type` 或 `password` 不一致。
+- 日志出现 `legacy T2D protocol v1`：对端还是旧版，请两端一起升级。
+- 日志出现 `lane on the ... port`：`server_upstream` 与 `server_downstream` 填反了。
+- 日志出现 `BBR is unavailable`：执行 `modprobe tcp_bbr`；容器内需在宿主机执行。
+- 有损链路上时延偏高：确认**接收数据的一端**具有 `CAP_NET_RAW`（下行看客户端，上行看服务端）。若端口经过本机 `iptables REDIRECT/DNAT` 转换，旁路读取无法匹配，也会退回普通模式。
+- 查看运行状态：每 60 秒及退出时输出 `[STATS]`，其中 `retrans` 为外层重传/发送段数，`aqm_drop` 为主动丢弃，`skipped` 为等待超时跳过的包。
 - 性能波动：确认测试时没有混合多个网络变量（延迟、丢包、限速同时变化）。

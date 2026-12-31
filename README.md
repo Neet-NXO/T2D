@@ -1,6 +1,8 @@
 # T2D
 
-T2D 是一个面向 UDP 业务（典型场景是 WireGuard）的 `UDP in TCP` 转发器，基于 gnet 实现。
+T2D 是一个面向 UDP 业务（典型场景是 WireGuard）的 `UDP in TCP` 转发器，专门为公网丢包、高时延链路设计。
+
+> 当前线路协议为 v2，与旧版（v1）不互通：**客户端和服务端必须一起升级**。配置文件无需任何改动。
 
 它的核心不是“把 UDP 套进 TCP”这么简单，而是把数据面拆成两条独立链路：
 - 上行链路：客户端 UDP -> 客户端上行 TCP -> 服务端 -> 后端 UDP
@@ -13,8 +15,10 @@ T2D 是一个面向 UDP 业务（典型场景是 WireGuard）的 `UDP in TCP` �
 - 上下行分流：上行和下行是两条独立 TCP 通道，独立重连、独立 lane、独立控制帧。
 - 分离式加密：`upstream_crypto` 和 `downstream_crypto` 完全独立，可不同算法、不同密码。
 - IPv4/IPv6 上下隔离：上行地址与下行地址分开配置，可按方向拆分到 IPv4/IPv6 或不同网络路径。
-- 多 lane 数据面：默认上/下行各 4 lane，按 `sessionID` 映射 lane，减少单连接拥塞影响。
-- 会话一致性：UDP 会话由 `sessionID` 绑定，lane 通过控制帧 (`hello/register/heartbeat`) 维护映射。
+- 多 lane 数据面：默认上/下行各 4 lane。单个会话（例如一个 WireGuard 接口）即可同时使用全部 lane，lane 只在真正能发送时才取数据，卡住的 lane 不会拖累其它 lane。
+- 抗丢包：外层使用 BBR；有损时自动附加前向纠错，并绕过内核按序队列提前取得已到达的数据，消除 TCP-in-TCP 的队头阻塞。
+- 低时延：队列有界并由 CoDel 管理，满载时也不会把时延推高到秒级，内层 TCP（BBR/CUBIC）能得到真实的拥塞信号。
+- 会话一致性：接收端按序号恢复会话内顺序并去重；每个客户端进程的会话相互隔离，一个服务端可同时服务多个客户端。
 - 参数稳态：性能关键参数固定在代码内，避免“手调参数后性能随机波动”。
 
 ## 程序特点（结合实现）
@@ -47,6 +51,18 @@ T2D 是一个面向 UDP 业务（典型场景是 WireGuard）的 `UDP in TCP` �
 - 下行走 IPv6 地址
 
 同样也可以上下行分别走不同 IDC 出口、不同运营商或不同策略路由。
+
+### 4) 各类“套娃”问题的处理
+
+| 问题 | 处理方式 |
+|---|---|
+| TCP in TCP：一个段丢失，后续数据全部等待重传 | 有损时把数据切成与 TCP 段对齐的分片并附加冗余，旁路读取已到达的段直接还原 |
+| TCP in TCP：内层看不到丢包，窗口无限膨胀 | 有界队列 + CoDel 主动给出拥塞信号 |
+| TCP in TCP：外层随机丢包降速、RTO 指数退避 | 每条连接单独启用 BBR，RTO 上限 1 秒 |
+| TCP in UDP（WireGuard 内的 TCP）：多路径乱序被误判为丢包 | 会话级重排，缺口最多等待约 3 个 RTT |
+| UDP in UDP（WireGuard 内的语音/游戏）：偶发卡顿 | 小包快速通道，到达即投递，有损时自动冗余 |
+
+原理与取舍见 `DESIGN.md`，实测数据见 `BENCHMARK.md`。
 
 补充：客户端会话键使用 `netip.AddrPort` 且对地址做 `Unmap` 归一化，避免 IPv4 与 IPv4-mapped IPv6 表示差异带来的重复会话。
 
@@ -110,32 +126,44 @@ go build -o build/t2d ./cmd/t2d
 - 把上下行端口分开做 ACL、限速、审计。
 - 把上下行地址分开做路由，必要时使用不同 IP 协议族（IPv4/IPv6）。
 - 生产环境避免 `none` / `xor`。
+- 确保内核提供 BBR（`modprobe tcp_bbr`）。T2D 会为自己的连接单独启用，无需修改系统默认算法；没有 BBR 时会退回 16 条 CUBIC lane 并打印告警，有损链路上的吞吐会明显下降。
+- 建议以 root 运行，或授予 `CAP_NET_ADMIN` 和 `CAP_NET_RAW`。缺少时仍可正常工作，只是性能退化：
+  - `CAP_NET_ADMIN`：使用 16MB 套接字缓冲（否则由内核自动调优）。
+  - `CAP_NET_RAW`：旁路读取乱序段（否则有损链路上存在队头阻塞）。
 - WireGuard 建议显式设置 `MTU = 1420`；若叠加 PPPoE/VLAN/IPv6，可试 `1380` 或 `1360`。
 
 ## 内置固定参数（不开放配置）
 
-以下参数由代码固定：
+以下参数由代码固定或在运行时自动调节：
 - 上/下行 lane 数量
-- 上/下行批处理阈值
-- 上行队列容量
-- 心跳间隔
-- 上行 stripe/reorder 参数
+- 队列时延目标、批处理大小
+- 冗余比例、重排等待时间
+- 保活间隔
 - TCP/UDP socket buffer（16MB）
-- gnet read/write buffer cap（1MB）
 
 ## 目录结构
 
 - `cmd/t2d`: 程序入口
 - `internal/client`: 客户端数据面
 - `internal/server`: 服务端数据面
-- `internal/protocol`: 包头与控制帧
+- `internal/tunnel`: 单方向的收发端、聚合速率调节
+- `internal/lane`: 单条外层 TCP 连接（握手、收发循环、分片）
+- `internal/txq`: 共享发送队列（公平调度、CoDel、快速通道）
+- `internal/reorder`: 接收端重排与去重
+- `internal/fec` / `internal/sniff`: 纠错分片 / 旁路读取
+- `internal/wire`: 线路格式
+- `internal/udpio`: 批量 UDP 收发（recvmmsg/sendmmsg/GSO/GRO）
+- `internal/tcpopt`: 外层 TCP 内核参数
 - `internal/crypto`: 加密实现
-- `internal/config`: 配置加载与默认值
+- `internal/config`: 配置加载、默认值与内置参数
+- `bench`: 压测工具与链路仿真
 
 ## 相关文档
 
 - `CONFIG_GUIDE.md`: 配置项说明
 - `CRYPTO_README.md`: 加密配置与排障
+- `DESIGN.md`: 数据面设计说明
+- `BENCHMARK.md`: 性能对照与复现方法
 - `README_EN.md`: English README
 
 ## 许可证

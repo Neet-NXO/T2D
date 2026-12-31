@@ -14,6 +14,7 @@ type link struct {
 	base     time.Duration
 	loss     float64
 	foreign  time.Duration
+	jitter   time.Duration
 	queue    float64
 }
 
@@ -45,6 +46,10 @@ func (l *link) run(g *governor, lanes int, d time.Duration) (queued time.Duratio
 		l.queue = min(l.queue+in-out, l.capacity*0.1)
 		rtt := l.base + l.foreign + time.Duration(l.queue/l.capacity*1e9)
 		for i := range shares {
+			rtt := rtt
+			if l.jitter > 0 {
+				rtt += rand.N(l.jitter)
+			}
 			cur := prev[i]
 			segs := out / float64(lanes) / mss
 			cur.MSS, cur.RTT, cur.MinRTT = mss, rtt, l.base
@@ -104,10 +109,28 @@ func TestGovernorIgnoresSparseTraffic(t *testing.T) {
 	}
 }
 
+// 回归：无线链路的抖动不是排队，既不能限速，也不能妨碍丢包估计（否则冗余不会启用）。
+func TestGovernorToleratesJitter(t *testing.T) {
+	var g governor
+	l := &link{capacity: 6e6, base: 60 * time.Millisecond, jitter: 25 * time.Millisecond, loss: 0.02}
+	q, util := l.run(&g, 4, 60*time.Second)
+	if util < 0.9 {
+		t.Fatalf("util=%.2f queue=%v", util, q)
+	}
+	if p := g.randomLoss(); p < 0.01 {
+		t.Fatalf("loss estimate %v on a jittery path", p)
+	}
+}
+
 func TestGovernorYieldsToForeignQueue(t *testing.T) {
 	var g governor
-	l := &link{capacity: 12.5e6, base: 80 * time.Millisecond, foreign: 60 * time.Millisecond}
-	l.run(&g, 4, 20*time.Second)
+	l := &link{capacity: 12.5e6, base: 80 * time.Millisecond}
+	l.run(&g, 4, 5*time.Second)
+	l.foreign = 60 * time.Millisecond // 其它流量随后占满队列
+	for s := range g.lanes {
+		g.leave(s)
+	}
+	l.run(&g, 4, 8*time.Second)
 	if g.yieldTo.IsZero() {
 		t.Fatal("governor should stop throttling when the queue is not ours")
 	}

@@ -491,7 +491,7 @@ type PathFunc func(prev, cur tcpopt.Info) Advice
 // 连带整个会话一起等待。先看余量，就能让其它 lane 接手。
 //
 // 只对 BBR 这样做：CUBIC 没有 ProbeRTT，而且只有窗口被真正用满时才会增窗，留出余量反而使它无法成长。
-func (c *Conn) waitRoom(report PathFunc) (int, error) {
+func (c *Conn) waitRoom(q *txq.Queue, report PathFunc) (int, error) {
 	for {
 		if !c.probesRTT || c.info.RTT < wanRTT && c.info.RTT > 0 {
 			c.tune(time.Now(), report)
@@ -502,8 +502,15 @@ func (c *Conn) waitRoom(report PathFunc) (int, error) {
 			return c.quantum, nil
 		}
 		c.apply(time.Now(), info, report)
-		if info.Room >= min(c.quantum, 4*info.MSS) {
-			return min(c.quantum, info.Room), nil
+		want := c.quantum
+		if c.tx.mss > 0 {
+			// 已有积压时直接凑成大块：数据反正在排队，而冗余占比能降低近一半。
+			if full := fec.Capacity(c.tx.mss); want < full && q.Backlog() > 2*full {
+				want = full
+			}
+		}
+		if info.Room >= min(want, 4*info.MSS) {
+			return min(want, info.Room), nil
 		}
 		time.Sleep(min(max(info.RTT/32, minRoomPoll), maxRoomPoll))
 		if err := tcpopt.WaitWritable(c.rc); err != nil {
@@ -583,7 +590,7 @@ func (c *Conn) WriteLoop(q *txq.Queue, report PathFunc) error {
 		if err := tcpopt.WaitWritable(c.rc); err != nil {
 			return err
 		}
-		budget, err := c.waitRoom(report)
+		budget, err := c.waitRoom(q, report)
 		if err != nil {
 			return err
 		}

@@ -11,10 +11,11 @@ import (
 // 多条并行 BBR 流会各自高估带宽，合计超发，把瓶颈队列长期顶满——既产生大量自造的丢包重传，
 // 又让隧道内所有流量背上额外的排队时延。
 //
-// 做法是观察排队时延（RTT 超出最小 RTT 的部分）：
+// 做法是观察排队时延（窗口平均 RTT 超出基线的部分）：
 //   - 队列积起来后，此时的交付速率就是瓶颈带宽，把总发送速率压到略低于它，直到队列排空；
 //   - 排空后贴着瓶颈带宽缓慢上探，适应带宽变化；
 //   - 随机丢包不会造成排队，因此不会触发限速——这正是选择 BBR 的意义所在；
+//   - 基线取近期各窗口平均 RTT 的最小值，而不是单个样本的最小值，因此无线链路的抖动不会被当成排队；
 //   - 如果压速后队列并不下降，说明队列是别的流量造成的，立即放开，由 BBR 自行竞争带宽。
 type governor struct {
 	lanes   map[*laneShare]struct{}
@@ -22,8 +23,10 @@ type governor struct {
 	acked   uint64 // 当前窗口内送达的字节数
 	rttSum  time.Duration
 	rttN    int
-	minRTT  time.Duration
+	minRTT  time.Duration // 单个样本的最小 RTT，仅用于确定窗口长度与门限
 	minAt   time.Time
+	floor   [2]time.Duration // 当前与上一周期内窗口平均 RTT 的最小值，两者较小者为基线
+	floorAt time.Time
 	cap     float64 // 当前总速率上限（字节/秒），0 为不限
 	base    float64 // 队列积压时测得的瓶颈带宽
 	seen    int     // 连续观察到排队的窗口数
@@ -55,6 +58,7 @@ const (
 	govMaxDrain   = 20               // 排空阶段的最长窗口数，超过即认为存在竞争流量
 	govYield      = 20 * time.Second // 检测到竞争后放开限速的时长
 	govMinRTTAge  = 60 * time.Second
+	govFloorSpan  = 20 * time.Second // 基线周期；排空阶段会不断刷新基线，因此自身造成的队列不会混入
 	lossHalfLife  = 10 * time.Second
 	lossEnter     = 0.0010
 	lossLeave     = 0.0002
@@ -87,7 +91,7 @@ func (g *governor) update(now time.Time, l *laneShare, prev, cur tcpopt.Info) ui
 		g.start = now
 	}
 	if dt := now.Sub(g.start); dt >= max(govWindow, g.minRTT) && g.rttN > 0 {
-		queued := g.rttSum/time.Duration(g.rttN) - g.minRTT
+		queued := g.queueing(now, g.rttSum/time.Duration(g.rttN))
 		rate := float64(g.acked) / dt.Seconds()
 		if queued <= g.threshold() || rate < govMinRate { // 排队期间的丢包多半是拥塞造成的，不计入随机丢包
 			decay := math.Exp2(-dt.Seconds() / lossHalfLife.Seconds())
@@ -110,6 +114,19 @@ func (g *governor) update(now time.Time, l *laneShare, prev, cur tcpopt.Info) ui
 		return 0
 	}
 	return max(uint64(g.cap*l.share), govMinRate/8)
+}
+
+// queueing 更新基线并返回本窗口的排队时延。
+func (g *governor) queueing(now time.Time, avg time.Duration) time.Duration {
+	if g.floorAt.IsZero() || now.Sub(g.floorAt) > govFloorSpan {
+		g.floor[1], g.floor[0], g.floorAt = g.floor[0], avg, now
+	}
+	g.floor[0] = min(g.floor[0], avg)
+	base := g.floor[0]
+	if g.floor[1] > 0 {
+		base = min(base, g.floor[1])
+	}
+	return avg - base
 }
 
 // allot 按最近的实际交付量分配各 lane 的份额，总和恒为 1。
