@@ -407,7 +407,7 @@ func (c *Client) logStats() {
 	logx.Infof("[STATS] Client - Sessions: %d, Lanes: %d up/%d down, Sent: %d bytes/%d packets, Received: %d bytes/%d packets, Errors: %d, Uptime: %v",
 		st.ActiveSessions.Load(), c.connectedN[0].Load(), c.connectedN[1].Load(),
 		st.BytesSent.Load(), st.PacketsSent.Load(), st.BytesReceived.Load(), st.PacketsReceived.Load(), st.Errors.Load(), st.Uptime())
-	logx.Infof("[STATS] Client - Upstream: rtt=%v retrans=%d/%d aqm_drop=%d dup=%d; Downstream: hold=%v dedup=%d late=%d skipped=%d",
-		rtt.Round(100*time.Microsecond), retrans, segs, c.up.Queue.Stats.Dropped.Load(), c.up.Queue.Stats.Duplicated.Load(),
+	logx.Infof("[STATS] Client - Upstream: rtt=%v retrans=%d/%d aqm_drop=%d dup=%d reinject=%d; Downstream: hold=%v dedup=%d late=%d skipped=%d",
+		rtt.Round(100*time.Microsecond), retrans, segs, c.up.Queue.Stats.Dropped.Load(), c.up.Queue.Stats.Duplicated.Load(), c.up.Queue.Stats.Reinjected.Load(),
 		time.Duration(c.down.Hold.Load()).Round(time.Millisecond), c.down.Stats.Duplicates.Load(), c.down.Stats.Late.Load(), c.down.Stats.Skipped.Load())
 }

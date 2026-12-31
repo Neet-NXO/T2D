@@ -427,8 +427,8 @@ func (s *Server) logStats() {
 		st.Errors.Load(), st.Uptime())
 	for _, p := range peers {
 		rtt, retrans, segs := p.down.Snapshot()
-		logx.Infof("[STATS] Client %s - Lanes: %d, Downstream: rtt=%v retrans=%d/%d aqm_drop=%d dup=%d; Upstream: hold=%v dedup=%d late=%d skipped=%d",
-			p, p.lanes.Load(), rtt.Round(100*time.Microsecond), retrans, segs, p.down.Queue.Stats.Dropped.Load(), p.down.Queue.Stats.Duplicated.Load(),
+		logx.Infof("[STATS] Client %s - Lanes: %d, Downstream: rtt=%v retrans=%d/%d aqm_drop=%d dup=%d reinject=%d; Upstream: hold=%v dedup=%d late=%d skipped=%d",
+			p, p.lanes.Load(), rtt.Round(100*time.Microsecond), retrans, segs, p.down.Queue.Stats.Dropped.Load(), p.down.Queue.Stats.Duplicated.Load(), p.down.Queue.Stats.Reinjected.Load(),
 			time.Duration(p.up.Hold.Load()).Round(time.Millisecond), p.up.Stats.Duplicates.Load(), p.up.Stats.Late.Load(), p.up.Stats.Skipped.Load())
 	}
 }

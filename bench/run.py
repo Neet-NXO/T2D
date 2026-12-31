@@ -47,13 +47,21 @@ def rss_mb(pid, key="VmHWM"):
 
 
 class Env:
-    def __init__(self, bindir, link, outer_cc="cubic", tcp_rmem="4096 131072 6291456", tcp_wmem="4096 16384 4194304"):
-        """link: None 表示 veth；否则为 dict(rate,delay,loss,queue,...)，delay 为单向时延。"""
+    def __init__(self, bindir, link, outer_cc="cubic", mem_max=212992, allowed_cc=None, drop_caps=()):
+        """link: None 表示 veth；否则为 dict(rate,delay,loss,queue,...)，delay 为单向时延。
+
+        默认采用主流发行版的出厂内核参数（rmem_max/wmem_max=212992，tcp_rmem/tcp_wmem 上限 6MB/4MB，cubic）。
+        drop_caps / allowed_cc 用于模拟低权限容器或没有 BBR 的主机，只影响 T2D 进程。"""
+        tcp_rmem, tcp_wmem = f"4096 131072 {max(6291456, mem_max)}", f"4096 16384 {max(4194304, mem_max)}"
+        self.drop_caps = drop_caps
+        self.saved = {k: sh(["sysctl", "-n", k]).strip() for k in ("net.core.rmem_max", "net.core.wmem_max", "net.ipv4.tcp_allowed_congestion_control")}
+        for k in ("rmem_max", "wmem_max"):
+            sh(["sysctl", "-qw", f"net.core.{k}={mem_max}"])
         self.bin, self.link = bindir, link
         self.procs, self.tmp = [], tempfile.mkdtemp(prefix="t2dbench-")
         self.cleanup_ns()
         # 非初始 netns 只能把“非受限”的拥塞算法设为默认值
-        sh(["sysctl", "-qw", "net.ipv4.tcp_allowed_congestion_control=" + sh("sysctl -n net.ipv4.tcp_available_congestion_control").strip()])
+        sh(["sysctl", "-qw", "net.ipv4.tcp_allowed_congestion_control=" + (allowed_cc or sh("sysctl -n net.ipv4.tcp_available_congestion_control").strip())])
         for ns in (CLI, SRV):
             sh(f"ip netns add {ns}")
             sh(f"ip -n {ns} link set lo up")
@@ -94,9 +102,13 @@ class Env:
                "reconnect_interval": 1, "reconnect_max_interval": 16, "reconnect_jitter_ms": 250, "max_packet_size": 1500, **common}
         for n, cfg in (("srv", srv), ("cli", cli)):
             json.dump(cfg, open(f"{self.tmp}/{n}.json", "w"))
-        s = self.spawn([binary, "-config", f"{self.tmp}/srv.json"], SRV, "t2d-srv")
+        wrap = []
+        if self.drop_caps:
+            caps = ",".join("-" + c for c in self.drop_caps)
+            wrap = ["setpriv", f"--bounding-set={caps}", f"--inh-caps={caps}"]
+        s = self.spawn(wrap + [binary, "-config", f"{self.tmp}/srv.json"], SRV, "t2d-srv")
         time.sleep(0.4)
-        c_ = self.spawn([binary, "-config", f"{self.tmp}/cli.json"], CLI, "t2d-cli")
+        c_ = self.spawn(wrap + [binary, "-config", f"{self.tmp}/cli.json"], CLI, "t2d-cli")
         self.t2d = (c_, s)
         time.sleep(1.5)
 
@@ -186,6 +198,8 @@ class Env:
                 p.kill()
         emu = open(f"{self.tmp}/linkem.log").read() if self.link is not None else ""
         self.cleanup_ns()
+        for k, v in self.saved.items():
+            sh(["sysctl", "-qw", f"{k}={v}"], check=False)
         shutil.rmtree(self.tmp, ignore_errors=True)
         return emu
 
@@ -198,9 +212,9 @@ class Env:
 
 # ------------------------------------------------------------------ 测试项
 
-def udp_test(bindir, binary, crypto, direction, size=1420, mbps=0, dur=8, link=None, outer_cc="cubic"):
+def udp_test(bindir, binary, crypto, direction, size=1420, mbps=0, dur=8, link=None, outer_cc="cubic", **env):
     """裸 UDP 灌包：转发效率。"""
-    with Env(bindir, link, outer_cc) as e:
+    with Env(bindir, link, outer_cc, **env) as e:
         e.spawn([f"{bindir}/udpbench", "server", "-listen", "127.0.0.1:51820"], SRV, "ub")
         e.start_t2d(binary, crypto)
         u0 = e.usage()
@@ -213,9 +227,9 @@ def udp_test(bindir, binary, crypto, direction, size=1420, mbps=0, dur=8, link=N
         return r
 
 
-def echo_test(bindir, binary, link, outer_cc, size=120, pps=60, dur=30, crypto="aes-128-gcm"):
+def echo_test(bindir, binary, link, outer_cc="cubic", size=120, pps=60, dur=30, crypto="aes-128-gcm", **env):
     """低速率小包往返时延（游戏/语音/DNS 类业务）。binary 为 None 时为裸 UDP 直连对照。"""
-    with Env(bindir, link, outer_cc) as e:
+    with Env(bindir, link, outer_cc, **env) as e:
         host = "127.0.0.1" if binary else B
         e.spawn([f"{bindir}/udpbench", "server", "-listen", f"{host}:51820"], SRV, "ub")
         if binary:
@@ -224,9 +238,9 @@ def echo_test(bindir, binary, link, outer_cc, size=120, pps=60, dur=30, crypto="
                                      "-pps", str(pps), "-dur", f"{dur}s"], timeout=dur + 60))
 
 
-def wg_test(bindir, binary, link, outer_cc, inner_cc, reverse=True, dur=15, crypto="aes-128-gcm", parallel=1, probe=False):
+def wg_test(bindir, binary, link, outer_cc, inner_cc, reverse=True, dur=15, crypto="aes-128-gcm", parallel=1, probe=False, **env):
     """内层 TCP over WireGuard over (T2D | 裸 UDP)。probe=True 时同时测满载下的隧道内时延。"""
-    with Env(bindir, link, outer_cc) as e:
+    with Env(bindir, link, outer_cc, **env) as e:
         if binary:
             e.start_t2d(binary, crypto)
             e.start_wg("127.0.0.1:51820")

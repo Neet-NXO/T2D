@@ -26,6 +26,7 @@ type governor struct {
 	minAt   time.Time
 	cap     float64 // 当前总速率上限（字节/秒），0 为不限
 	base    float64 // 队列积压时测得的瓶颈带宽
+	seen    int     // 连续观察到排队的窗口数
 	drain   int     // 连续处于排空阶段的窗口数
 	probe   float64 // 当前上探步长
 	yieldTo time.Time
@@ -42,7 +43,11 @@ type laneShare struct {
 }
 
 const (
-	govWindow     = 100 * time.Millisecond
+	govWindow = 100 * time.Millisecond
+	// govMinRate（字节/秒）以下不介入。稀疏流会遇到对端的延迟确认，RTT 虚高约 40ms，
+	// 而此时的交付速率只是业务自身的速率而非瓶颈带宽，据此限速会把刚起步的连接掐死。
+	govMinRate    = 512 << 10
+	govConfirm    = 2 // 连续多少个窗口观察到排队才介入
 	govDrainGain  = 0.90
 	govCruiseGain = 0.98
 	govProbeMin   = 0.01 // 上探起始步长，之后每个窗口翻倍，直到再次出现排队
@@ -83,17 +88,18 @@ func (g *governor) update(now time.Time, l *laneShare, prev, cur tcpopt.Info) ui
 	}
 	if dt := now.Sub(g.start); dt >= max(govWindow, g.minRTT) && g.rttN > 0 {
 		queued := g.rttSum/time.Duration(g.rttN) - g.minRTT
-		if queued <= g.threshold() { // 排队期间的丢包多半是拥塞造成的，不计入随机丢包
+		rate := float64(g.acked) / dt.Seconds()
+		if queued <= g.threshold() || rate < govMinRate { // 排队期间的丢包多半是拥塞造成的，不计入随机丢包
 			decay := math.Exp2(-dt.Seconds() / lossHalfLife.Seconds())
 			g.lossR = g.lossR*decay + float64(g.retrans)
 			g.lossS = g.lossS*decay + float64(g.segs)
 		}
 		g.retrans, g.segs = 0, 0
 		if dt < 2*time.Second { // 过长的窗口跨越了空闲期，没有参考价值
-			g.step(now, float64(g.acked)/dt.Seconds(), queued)
+			g.step(now, rate, queued)
 			g.allot()
 		} else {
-			g.cap, g.drain = 0, 0
+			g.cap, g.seen, g.drain = 0, 0, 0
 		}
 		for s := range g.lanes {
 			s.acked = 0
@@ -103,7 +109,7 @@ func (g *governor) update(now time.Time, l *laneShare, prev, cur tcpopt.Info) ui
 	if g.cap == 0 {
 		return 0
 	}
-	return max(uint64(g.cap*l.share), 32<<10)
+	return max(uint64(g.cap*l.share), govMinRate/8)
 }
 
 // allot 按最近的实际交付量分配各 lane 的份额，总和恒为 1。
@@ -148,19 +154,24 @@ func (g *governor) step(now time.Time, rate float64, queued time.Duration) {
 	if now.Before(g.yieldTo) {
 		return
 	}
-	switch {
-	case queued > threshold:
-		if g.drain == 0 {
+	if queued > threshold && rate >= govMinRate {
+		// 队列非空时交付速率等于瓶颈带宽，取整个阶段的最大值以抵消测量噪声
+		if g.seen == 0 {
 			g.base = rate
-		} else {
-			g.base = max(g.base, rate) // 队列非空时交付速率等于瓶颈带宽，取最大值以抵消测量噪声
 		}
-		g.drain++
-		if g.drain > govMaxDrain {
-			g.cap, g.drain, g.yieldTo = 0, 0, now.Add(govYield)
+		g.base = max(g.base, rate)
+		if g.seen++; g.seen < govConfirm && g.cap == 0 {
+			return
+		}
+		if g.drain++; g.drain > govMaxDrain {
+			g.cap, g.seen, g.drain, g.yieldTo = 0, 0, 0, now.Add(govYield)
 			return
 		}
 		g.cap = g.base * govDrainGain
+		return
+	}
+	g.seen = 0
+	switch {
 	case g.cap > 0 && g.drain > 0:
 		g.drain = 0
 		g.probe = govProbeMin

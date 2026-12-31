@@ -91,9 +91,10 @@ func Query(c syscall.RawConn) (Info, bool) {
 		Retrans:      uint64(ti.Total_retrans),
 		Segments:     uint64(ti.Data_segs_out),
 		MSS:          int(ti.Snd_mss),
+		Unsent:       int(ti.Notsent_bytes),
 	}
 	inflight := int(ti.Unacked) - int(ti.Sacked) - int(ti.Lost) + int(ti.Retrans)
-	in.Room = (int(ti.Snd_cwnd)-inflight)*in.MSS - int(ti.Notsent_bytes)
+	in.Room = (int(ti.Snd_cwnd)-inflight)*in.MSS - in.Unsent
 	if in.PacingRate == ^uint64(0) {
 		in.PacingRate = 0
 	}

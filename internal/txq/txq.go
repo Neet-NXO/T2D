@@ -29,6 +29,7 @@ const (
 	dupShare      = 16        // 冗余最多占实际吞吐的 1/16
 	gatherMinRate = 256 << 10 // 低于该速率（字节/秒）不聚批：稀疏流更在意时延
 	dupFresh      = int64(8 * time.Millisecond)
+	reinjectFresh = int64(200 * time.Millisecond)
 	expressStale  = int64(500 * time.Millisecond)
 	minBacklogCap = 512 << 10
 )
@@ -102,9 +103,9 @@ func NewFlow(session uint32) *Flow {
 }
 
 type dup struct {
-	p    Packet
-	from *Slot
-	ts   int64
+	p       Packet
+	from    *Slot
+	expires int64
 }
 
 // Slot 代表一条正在从队列取数据的 lane 连接。
@@ -118,6 +119,7 @@ type Slot struct {
 type Stats struct {
 	Dropped    atomic.Uint64 // AQM / 溢出丢弃的包数
 	Duplicated atomic.Uint64 // 额外冗余发送的包数
+	Reinjected atomic.Uint64 // 因 lane 停滞而改由其它 lane 重发的包数
 }
 
 // Queue 是共享发送队列。
@@ -414,7 +416,7 @@ func (q *Queue) takeLocked(s *Slot, out []Packet, maxBytes int) []Packet {
 		kept := q.dups[:0]
 		for _, d := range q.dups {
 			switch {
-			case now-d.ts > dupFresh:
+			case now > d.expires:
 				d.p.chunk.Release()
 			case d.from == s || budget <= 0:
 				kept = append(kept, d)
@@ -535,12 +537,28 @@ func (q *Queue) duplicateLocked(s *Slot, pkts []Packet, now int64) {
 		}
 		q.tokens -= cost
 		p.chunk.Retain(1)
-		q.dups = append(q.dups, dup{p: *p, from: s, ts: now})
+		q.dups = append(q.dups, dup{p: *p, from: s, expires: now + dupFresh})
 		added = true
 	}
 	if added {
 		q.wakeLocked(s)
 	}
+}
+
+// Reinject 把 s 已取走但迟迟未能发出的数据报交给其它 lane 再发一次；调用方仍持有原引用。
+func (q *Queue) Reinject(s *Slot, pkts []Packet) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return
+	}
+	expires := q.now() + reinjectFresh
+	for i := range pkts {
+		pkts[i].chunk.Retain(1)
+		q.dups = append(q.dups, dup{p: pkts[i], from: s, expires: expires})
+	}
+	q.Stats.Reinjected.Add(uint64(len(pkts)))
+	q.wakeLocked(s)
 }
 
 // Release 归还 Pull 返回的数据报。

@@ -506,6 +506,18 @@ func (c *Conn) waitRoom(report PathFunc) (int, error) {
 	}
 }
 
+// sendTime 估计把 n 字节连同已积压的数据全部发出所需的时间。
+func (c *Conn) sendTime(n int) time.Duration {
+	rate := max(c.info.PacingRate, c.info.DeliveryRate)
+	if c.pace > 0 {
+		rate = min(rate, c.pace)
+	}
+	if rate == 0 {
+		return maxStall
+	}
+	return time.Duration(float64(n+c.unsent) / float64(rate) * 1e9)
+}
+
 // tune 周期性读取 TCP_INFO 并应用。
 func (c *Conn) tune(now time.Time, report PathFunc) {
 	if now.Sub(c.lastTune) < tuneInterval {
@@ -551,6 +563,9 @@ func (c *Conn) WriteLoop(q *txq.Queue, report PathFunc) error {
 	slot := q.Attach()
 	defer q.Detach(slot)
 	c.addOnClose(func() { q.Detach(slot) })
+	var guard stallGuard
+	guard.init(c, q, slot)
+	defer guard.stop()
 	var pkts []txq.Packet
 	for {
 		// 先确认可写再取数据：这样卡住的 lane 不会占住任何数据报。
@@ -578,11 +593,19 @@ func (c *Conn) WriteLoop(q *txq.Queue, report PathFunc) error {
 		if ping {
 			c.lastPing = now
 		}
-		txq.Release(pkts)
+		guarded := len(pkts) > 0 && c.info.RTT >= wanRTT
+		if guarded {
+			guard.begin(pkts, c.sendTime(len(buf)))
+		} else {
+			txq.Release(pkts)
+		}
 		if c.tx.mss > 0 {
 			err = c.writeShards(buf, seq)
 		} else {
 			err = c.write(buf)
+		}
+		if guarded {
+			guard.written()
 		}
 		if err != nil {
 			return err

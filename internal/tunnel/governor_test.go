@@ -91,6 +91,19 @@ func TestGovernorMeasuresRandomLoss(t *testing.T) {
 	}
 }
 
+// 回归：稀疏流因对端延迟确认而 RTT 虚高，不得被当成排队而限速；其丢包仍需计入估计。
+func TestGovernorIgnoresSparseTraffic(t *testing.T) {
+	var g governor
+	l := &link{capacity: 200e3, base: 80 * time.Millisecond, foreign: 40 * time.Millisecond, loss: 0.02}
+	l.run(&g, 4, 20*time.Second)
+	if g.cap != 0 {
+		t.Fatalf("sparse traffic was capped at %.0f B/s", g.cap)
+	}
+	if p := g.randomLoss(); p < 0.01 {
+		t.Fatalf("loss of sparse traffic ignored: %v", p)
+	}
+}
+
 func TestGovernorYieldsToForeignQueue(t *testing.T) {
 	var g governor
 	l := &link{capacity: 12.5e6, base: 80 * time.Millisecond, foreign: 60 * time.Millisecond}
