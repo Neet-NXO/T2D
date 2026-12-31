@@ -68,6 +68,12 @@ test:
 	go test ./...
 	@echo "Tests completed"
 
+# 端到端压测（需要 root，约 1.5 小时；结果写入 build/bench/results.jsonl，可中断后续跑）
+.PHONY: bench
+bench: build
+	python3 bench/run.py --t2d new=$(BUILD_DIR)/$(APP_NAME)
+	python3 bench/report.py $(BUILD_DIR)/bench/results.jsonl
+
 # 安装
 .PHONY: install
 install:
@@ -111,5 +117,6 @@ help:
 	@echo "  vet          - Run go vet"
 	@echo "  deps         - Download and tidy dependencies"
 	@echo "  test         - Run tests"
+	@echo "  bench        - Run end-to-end benchmarks (root)"
 	@echo "  install      - Install the application"
 	@echo "  help         - Show this help message"

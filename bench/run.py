@@ -12,7 +12,7 @@
 用法：
   bench/run.py --t2d new=build/T2D --t2d old=/path/to/old --suite all --out bench/results
 """
-import argparse, json, os, shutil, signal, statistics, subprocess, sys, tempfile, time
+import argparse, json, os, re, shutil, signal, statistics, subprocess, sys, tempfile, time
 
 CLI, SRV = "t2dcli", "t2dsrv"
 A, B = "10.71.0.1", "10.71.0.2"
@@ -350,6 +350,7 @@ def main():
     ap.add_argument("--t2d", action="append", required=True, metavar="new=PATH|old=PATH")
     ap.add_argument("--suite", default="all", help="逗号分隔：forward,steady,idle,outage,latency,loss,rtt,burst,upload,parallel,bufferbloat,degraded")
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--only", default="", help="只运行 '场景/变体' 匹配该正则的项，可配合更大的 --reps 为波动大的场景补充采样")
     ap.add_argument("--bin", default=os.path.join(ROOT, "build", "bench"), help="linkem / udpbench / wireguard 所在目录，缺失时自动构建")
     ap.add_argument("--out", default=os.path.join(ROOT, "build", "bench", "results.jsonl"))
     a = ap.parse_args()
@@ -369,7 +370,7 @@ def main():
             k = (r["suite"], r["scene"], r["variant"])
             done[k] = done.get(k, 0) + 1
     for suite, scene, variant, n, fn in suites(a.bin, bins, a.reps):
-        if want and suite not in want:
+        if (want and suite not in want) or not re.search(a.only, f"{scene}/{variant}"):
             continue
         for i in range(done.get((suite, scene, variant), 0), n):
             try:
