@@ -60,7 +60,7 @@ func (l *link) run(g *governor, lanes int, d time.Duration) (queued time.Duratio
 					cur.Retrans++
 				}
 			}
-			pace[i] = g.update(now, shares[i], prev[i], cur)
+			pace[i] = g.update(now, shares[i], prev[i], cur, true)
 			prev[i] = cur
 		}
 		if e > d/2 {
@@ -134,42 +134,100 @@ func TestGovernorLeavesStartupAlone(t *testing.T) {
 	lanes := [2]*laneShare{{}, {}}
 	g.join(lanes[0])
 	g.join(lanes[1])
-	now, prev := time.Unix(1000, 0), tcpopt.Info{MSS: 1448, MinRTT: 80 * time.Millisecond, RTT: 80 * time.Millisecond}
-	step := func(startup [2]bool, segs uint64, rtt time.Duration) (pace [2]uint64) {
+	now := time.Unix(1000, 0)
+	prev := [2]tcpopt.Info{}
+	// step 推进 50ms；segs 为各 lane 在此期间送达的段数
+	step := func(startup [2]bool, segs [2]float64, backlogged bool) (pace [2]uint64) {
 		now = now.Add(50 * time.Millisecond)
-		cur := prev
-		cur.Delivered, cur.RTT = prev.Delivered+segs, rtt
 		for i, l := range lanes {
+			cur := prev[i]
+			cur.MSS, cur.MinRTT, cur.RTT = 1448, 80*time.Millisecond, 120*time.Millisecond
+			if prev[i].MSS == 0 {
+				cur.RTT = 80 * time.Millisecond
+			}
+			cur.Delivered += uint64(segs[i])
 			cur.Startup = startup[i]
-			pace[i] = g.update(now, l, prev, cur)
+			pace[i] = g.update(now, l, prev[i], cur, backlogged)
+			prev[i] = cur
 		}
-		prev = cur
 		return pace
 	}
-	const inflated = 120 * time.Millisecond
-	both, none := [2]bool{true, true}, [2]bool{}
-	step(both, 50, 80*time.Millisecond)
-	for i := 0; i < 100; i++ {
-		if p := step(both, 50, inflated); p != [2]uint64{} {
-			t.Fatalf("lanes capped at %v during startup", p)
+	both := [2]bool{true, true}
+	// 业务量不大，RTT 因延迟确认虚高：无论持续多久都不限速，也不得误认为有竞争流量
+	for i := 0; i < 200; i++ {
+		if p := step(both, [2]float64{50, 50}, false); p != [2]uint64{} {
+			t.Fatalf("sparse lanes capped at %v during startup", p)
+		}
+	}
+	// 随后满载，速率指数增长
+	n := 50.0
+	for ; n < 5000; n *= 1.3 {
+		if p := step(both, [2]float64{n, n}, true); p != [2]uint64{} {
+			t.Fatalf("growing lanes capped at %v", p)
 		}
 	}
 	if !g.yieldTo.IsZero() {
 		t.Fatal("startup must not be mistaken for competing traffic")
 	}
-	// 起步结束后排队仍在：照常介入
+	// 不再增长而排队仍在：即使 BBR 仍停留在 STARTUP 也要介入，且上限贴近真实带宽
 	var p [2]uint64
-	for i := 0; i < 10; i++ {
-		p = step(none, 2000, inflated)
+	for i := 0; i < 2*govPlateau+8; i++ {
+		p = step(both, [2]float64{n, n}, true)
 	}
-	if p[0] == 0 || p[1] == 0 {
-		t.Fatalf("governor did not engage after startup: %v", p)
+	if real := n * 1448 * 20; float64(p[0]) < real*0.8 || float64(p[0]) > real || p[1] == 0 {
+		t.Fatalf("stuck in startup: capped at %v, lane bandwidth %.0f", p, real)
 	}
-	// 一条 lane 重连后重新起步：它不受限，其余 lane 维持原有上限
-	for i := 0; i < 60; i++ {
-		if p = step([2]bool{true, false}, 2000, inflated); p[0] != 0 || p[1] == 0 {
-			t.Fatalf("step %d: reconnected lane %d, other lane %d", i, p[0], p[1])
+	// 只有一条 lane 滞留在 STARTUP 且没有排队：仍以其峰值为上限促使它退出，退出后立即撤销
+	free := &governor{}
+	l := &laneShare{startup: true, peak: 1e7, flat: govPlateau}
+	free.join(l)
+	at := time.Unix(2000, 0)
+	in := tcpopt.Info{MSS: 1448, RTT: 80 * time.Millisecond, MinRTT: 80 * time.Millisecond, Startup: true}
+	if got := free.update(at, l, in, in, true); got != 1e7 {
+		t.Fatalf("lane stuck in startup: pace %d, want its peak", got)
+	}
+	in.Startup = false
+	if got := free.update(at, l, in, in, true); got != 0 {
+		t.Fatalf("pace %d after startup, want none", got)
+	}
+	// 一条 lane 重连后重新起步：增长期间不受限，其余 lane 维持原有上限
+	g.leave(lanes[0])
+	lanes[0], prev[0] = &laneShare{}, tcpopt.Info{}
+	g.join(lanes[0])
+	for m := 10.0; m < n; m *= 1.3 {
+		if p = step([2]bool{true, false}, [2]float64{m, n}, true); p[0] != 0 || p[1] == 0 {
+			t.Fatalf("reconnected lane capped at %d, other lane %d", p[0], p[1])
 		}
+	}
+}
+
+// 回归：停留在 STARTUP 的 lane 以自身峰值为上限，但带宽变大后必须能涨上去，不得被锁死在旧峰值。
+func TestStuckStartupLaneStillGrows(t *testing.T) {
+	var g governor
+	l := &laneShare{}
+	g.join(l)
+	now, in, pace := time.Unix(1000, 0), tcpopt.Info{MSS: 1448, RTT: 40 * time.Millisecond, MinRTT: 40 * time.Millisecond, Startup: true}, uint64(0)
+	capacity, rate := 2e6, 2e6
+	run := func(d time.Duration) {
+		for e := time.Duration(0); e < d; e += 50 * time.Millisecond {
+			now = now.Add(50 * time.Millisecond)
+			rate = min(rate*2, capacity) // BBR 在 STARTUP 中每个 RTT 翻倍
+			if pace > 0 {
+				rate = min(rate, float64(pace))
+			}
+			prev := in
+			in.Delivered += uint64(rate * 0.05 / 1448)
+			pace = g.update(now, l, prev, in, true)
+		}
+	}
+	run(5 * time.Second)
+	if pace == 0 {
+		t.Fatal("lane that stopped growing should be limited to its peak")
+	}
+	capacity = 200e6
+	run(8 * time.Second)
+	if rate < 0.9*capacity {
+		t.Fatalf("lane locked at %.0f B/s, path offers %.0f", rate, capacity)
 	}
 }
 

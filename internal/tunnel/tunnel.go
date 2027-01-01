@@ -63,7 +63,7 @@ func (s *Sender) report(l *laneShare, prev, cur tcpopt.Info, sharded bool) lane.
 	retrans := cur.Retrans - prev.Retrans
 	s.retrans.Add(retrans)
 	s.segments.Add(cur.Segments - prev.Segments)
-	now := time.Now()
+	now, backlogged := time.Now(), s.Queue.Backlog() > 0
 	s.mu.Lock()
 	if retrans > 0 {
 		s.lossAt = now
@@ -75,7 +75,7 @@ func (s *Sender) report(l *laneShare, prev, cur tcpopt.Info, sharded bool) lane.
 			s.rtt += (cur.RTT - s.rtt) / 8
 		}
 	}
-	advice := lane.Advice{Pace: s.gov.update(now, l, prev, cur), Loss: s.gov.randomLoss()}
+	advice := lane.Advice{Pace: s.gov.update(now, l, prev, cur, backlogged), Loss: s.gov.randomLoss()}
 	if sharded {
 		s.shardAt = now
 	}
