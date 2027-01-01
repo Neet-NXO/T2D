@@ -2,3 +2,4 @@ build/
 generated/
 *.test
 *.out
+__pycache__/

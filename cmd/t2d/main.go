@@ -10,6 +10,7 @@ import (
 
 	"t2d/internal/app"
 	"t2d/internal/config"
+	"t2d/internal/cpuload"
 )
 
 func main() {
@@ -41,6 +42,10 @@ func main() {
 	if err := app.Start(); err != nil {
 		log.Fatalf("启动应用失败: %v", err)
 	}
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go cpuload.AdaptProcs(stop)
 
 	// 等待信号
 	sigChan := make(chan os.Signal, 1)

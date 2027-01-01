@@ -5,6 +5,7 @@ import (
 
 	"t2d/internal/client"
 	"t2d/internal/config"
+	"t2d/internal/logx"
 	"t2d/internal/server"
 )
 
@@ -12,16 +13,19 @@ import (
 type App interface {
 	Start() error
 	Stop() error
-	Run() error
 }
 
 // New 根据配置创建应用实例
 func New(cfg *config.Config) (App, error) {
-	if cfg.IsClient() {
+	if !logx.SetLevel(cfg.LogLevel) {
+		logx.Warnf("Unknown log_level %q, using info", cfg.LogLevel)
+	}
+	switch {
+	case cfg.IsClient():
 		return client.New(cfg)
-	} else if cfg.IsServer() {
+	case cfg.IsServer():
 		return server.New(cfg)
-	} else {
+	default:
 		return nil, fmt.Errorf("invalid mode: %s, must be 'client' or 'server'", cfg.Mode)
 	}
 }

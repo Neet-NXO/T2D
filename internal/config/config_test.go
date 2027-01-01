@@ -3,42 +3,33 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
 func TestSetDefaults(t *testing.T) {
 	cfg := Config{}
 	setDefaults(&cfg)
-	if cfg.ReconnectInterval != 1 || cfg.ReconnectMaxInterval != 30 || cfg.ReconnectJitterMs != 0 {
-		t.Fatalf("reconnect defaults not applied: interval=%d max=%d jitter=%d",
-			cfg.ReconnectInterval, cfg.ReconnectMaxInterval, cfg.ReconnectJitterMs)
+	want := Config{
+		ReconnectInterval: 1, ReconnectMaxInterval: 30, SessionTimeout: 300, BufferSize: 65536, MaxPacketSize: 65536, LogLevel: "info",
+		UpstreamCrypto: CryptoConfig{Type: "none"}, DownstreamCrypto: CryptoConfig{Type: "none"},
 	}
-	if cfg.UpstreamQueueSize != 8192 || cfg.UpstreamBatchMaxPackets != 256 || cfg.UpstreamBatchMaxBytes != 4*1024*1024 {
-		t.Fatalf("upstream batch defaults not applied: queue=%d packets=%d bytes=%d",
-			cfg.UpstreamQueueSize, cfg.UpstreamBatchMaxPackets, cfg.UpstreamBatchMaxBytes)
-	}
-	if cfg.UpstreamLaneCount != 4 || cfg.DownstreamLaneCount != 4 {
-		t.Fatalf("lane defaults not applied: up=%d down=%d", cfg.UpstreamLaneCount, cfg.DownstreamLaneCount)
-	}
-	if cfg.UpstreamReorderWindow != 128 || cfg.UpstreamReorderHoldMs != 3 {
-		t.Fatalf("upstream reorder defaults not applied: window=%d hold=%d",
-			cfg.UpstreamReorderWindow, cfg.UpstreamReorderHoldMs)
-	}
-	if cfg.DownstreamBatchMaxPackets != 128 || cfg.DownstreamBatchMaxBytes != 512*1024 || cfg.DownstreamBatchMaxDelayMs != 1 {
-		t.Fatalf("downstream batch defaults not applied: packets=%d bytes=%d delay=%d",
-			cfg.DownstreamBatchMaxPackets, cfg.DownstreamBatchMaxBytes, cfg.DownstreamBatchMaxDelayMs)
-	}
-	if cfg.HeartbeatIntervalMs != 1000 {
-		t.Fatalf("heartbeat default not applied: %d", cfg.HeartbeatIntervalMs)
-	}
-	if cfg.UpstreamCrypto.Type != "none" || cfg.DownstreamCrypto.Type != "none" {
-		t.Fatalf("crypto defaults not applied: %+v %+v", cfg.UpstreamCrypto, cfg.DownstreamCrypto)
+	if !reflect.DeepEqual(cfg, want) {
+		t.Fatalf("defaults:\n got %+v\nwant %+v", cfg, want)
 	}
 }
 
+func TestSetDefaultsNormalizesReconnect(t *testing.T) {
+	cfg := Config{ReconnectInterval: 10, ReconnectMaxInterval: 3, ReconnectJitterMs: -1}
+	setDefaults(&cfg)
+	if cfg.ReconnectMaxInterval != 10 || cfg.ReconnectJitterMs != 0 {
+		t.Fatalf("max=%d jitter=%d", cfg.ReconnectMaxInterval, cfg.ReconnectJitterMs)
+	}
+}
+
+// 旧配置里可能残留已内置化的调优字段，必须能正常加载并被忽略。
 func TestLoadIgnoresTuningFieldsFromJSON(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "cfg.json")
+	path := filepath.Join(t.TempDir(), "cfg.json")
 	data := []byte(`{
   "mode":"client",
   "listen_addr":"0.0.0.0:51820",
@@ -46,38 +37,49 @@ func TestLoadIgnoresTuningFieldsFromJSON(t *testing.T) {
   "server_downstream":"127.0.0.1:9002",
   "upstream_queue_size":1,
   "upstream_batch_max_packets":1,
-  "upstream_batch_max_bytes":1,
-  "upstream_batch_max_delay_ms":99,
   "upstream_lane_count":99,
   "downstream_lane_count":99,
-  "downstream_batch_max_packets":1,
-  "downstream_batch_max_bytes":1,
-  "downstream_batch_max_delay_ms":99,
   "heartbeat_interval_ms":99,
   "upstream_stripe_enabled":true,
-  "upstream_reorder_window":1,
-  "upstream_reorder_hold_ms":1
+  "upstream_reorder_window":1
 }`)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
+		t.Fatal(err)
 	}
-
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
+	if !cfg.IsClient() || cfg.ListenAddr != "0.0.0.0:51820" || cfg.ServerDownstream != "127.0.0.1:9002" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
 
-	if cfg.UpstreamQueueSize != 8192 || cfg.UpstreamBatchMaxPackets != 256 || cfg.UpstreamBatchMaxBytes != 4*1024*1024 {
-		t.Fatalf("fixed upstream tuning not applied: %+v", cfg)
+// 仓库自带的模板是对用户的承诺：字段名与取值含义不得改变。
+func TestShippedTemplates(t *testing.T) {
+	client, err := Load("../../client_config.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if cfg.UpstreamLaneCount != 4 || cfg.DownstreamLaneCount != 4 {
-		t.Fatalf("fixed lane counts not applied: up=%d down=%d", cfg.UpstreamLaneCount, cfg.DownstreamLaneCount)
+	none := CryptoConfig{Type: "none"}
+	wantClient := &Config{
+		Mode: "client", ListenAddr: "0.0.0.0:51820", ServerUpstream: "100.10.0.1:9001", ServerDownstream: "100.10.0.1:9002",
+		ReconnectInterval: 1, ReconnectMaxInterval: 16, ReconnectJitterMs: 250, SessionTimeout: 300, BufferSize: 4194304,
+		MaxPacketSize: 1500, LogLevel: "info", UpstreamCrypto: none, DownstreamCrypto: none,
 	}
-	if cfg.DownstreamBatchMaxPackets != 128 || cfg.DownstreamBatchMaxBytes != 512*1024 || cfg.DownstreamBatchMaxDelayMs != 1 {
-		t.Fatalf("fixed downstream tuning not applied: packets=%d bytes=%d delay=%d",
-			cfg.DownstreamBatchMaxPackets, cfg.DownstreamBatchMaxBytes, cfg.DownstreamBatchMaxDelayMs)
+	if !reflect.DeepEqual(client, wantClient) {
+		t.Fatalf("client template:\n got %+v\nwant %+v", client, wantClient)
 	}
-	if cfg.HeartbeatIntervalMs != 1000 || cfg.UpstreamStripeEnabled {
-		t.Fatalf("fixed control tuning not applied: heartbeat=%d stripe=%v", cfg.HeartbeatIntervalMs, cfg.UpstreamStripeEnabled)
+	server, err := Load("../../server_config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantServer := &Config{
+		Mode: "server", UpstreamPort: ":9001", DownstreamPort: ":9002", BackendAddr: "127.0.0.1:51820",
+		ReconnectInterval: 5, ReconnectMaxInterval: 30, SessionTimeout: 300, BufferSize: 4194304, MaxPacketSize: 65536, LogLevel: "info",
+		UpstreamCrypto: none, DownstreamCrypto: none,
+	}
+	if !reflect.DeepEqual(server, wantServer) {
+		t.Fatalf("server template:\n got %+v\nwant %+v", server, wantServer)
 	}
 }

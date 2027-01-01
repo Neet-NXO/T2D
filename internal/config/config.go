@@ -12,45 +12,27 @@ type CryptoConfig struct {
 	Password string `json:"password,omitempty"` // 密码（可选）
 }
 
-const (
-	DefaultSocketBuffer        = 16 * 1024 * 1024
-	DefaultTCPBuffer           = 16 * 1024 * 1024
-	DefaultTCPKeepAliveSeconds = 30
-	DefaultGnetReadBufferCap   = 1024 * 1024
-	DefaultGnetWriteBufferCap  = 1024 * 1024
-)
-
-// Config 配置文件结构
+// Config 配置文件结构。
+//
+// 这里只有用户需要关心的部署参数；性能参数全部固定在 tuning.go 中，
+// 配置文件里即使出现旧的调优字段也会被忽略。
 type Config struct {
-	Mode                      string       `json:"mode"`                   // "client" or "server"
-	ListenAddr                string       `json:"listen_addr"`            // 客户端UDP监听地址
-	ServerUpstream            string       `json:"server_upstream"`        // 服务器上行地址 (客户端用)
-	ServerDownstream          string       `json:"server_downstream"`      // 服务器下行地址 (客户端用)
-	UpstreamPort              string       `json:"upstream_port"`          // 服务端上行监听端口
-	DownstreamPort            string       `json:"downstream_port"`        // 服务端下行监听端口
-	BackendAddr               string       `json:"backend_addr"`           // 服务端后端UDP地址
-	ReconnectInterval         int          `json:"reconnect_interval"`     // TCP重连初始间隔（秒）
-	ReconnectMaxInterval      int          `json:"reconnect_max_interval"` // TCP最大重连间隔（秒）
-	ReconnectJitterMs         int          `json:"reconnect_jitter_ms"`    // TCP重连抖动（毫秒）
-	SessionTimeout            int          `json:"session_timeout"`        // UDP会话超时（秒）
-	BufferSize                int          `json:"buffer_size"`            // 缓冲区大小
-	MaxPacketSize             int          `json:"max_packet_size"`        // 最大包大小
-	UpstreamQueueSize         int          `json:"-"`                      // 固定内置，不允许用户配置
-	UpstreamBatchMaxPackets   int          `json:"-"`                      // 固定内置，不允许用户配置
-	UpstreamBatchMaxBytes     int          `json:"-"`                      // 固定内置，不允许用户配置
-	UpstreamBatchMaxDelayMs   int          `json:"-"`                      // 固定内置，不允许用户配置
-	UpstreamStripeEnabled     bool         `json:"-"`                      // 固定内置，不允许用户配置
-	UpstreamReorderWindow     int          `json:"-"`                      // 固定内置，不允许用户配置
-	UpstreamReorderHoldMs     int          `json:"-"`                      // 固定内置，不允许用户配置
-	UpstreamLaneCount         int          `json:"-"`                      // 固定内置，不允许用户配置
-	DownstreamLaneCount       int          `json:"-"`                      // 固定内置，不允许用户配置
-	DownstreamBatchMaxPackets int          `json:"-"`                      // 固定内置，不允许用户配置
-	DownstreamBatchMaxBytes   int          `json:"-"`                      // 固定内置，不允许用户配置
-	DownstreamBatchMaxDelayMs int          `json:"-"`                      // 固定内置，不允许用户配置
-	HeartbeatIntervalMs       int          `json:"-"`                      // 固定内置，不允许用户配置
-	LogLevel                  string       `json:"log_level"`              // 日志级别
-	UpstreamCrypto            CryptoConfig `json:"upstream_crypto"`        // 上行加密配置
-	DownstreamCrypto          CryptoConfig `json:"downstream_crypto"`      // 下行加密配置
+	Mode                 string       `json:"mode"`                   // "client" or "server"
+	ListenAddr           string       `json:"listen_addr"`            // 客户端UDP监听地址
+	ServerUpstream       string       `json:"server_upstream"`        // 服务器上行地址 (客户端用)
+	ServerDownstream     string       `json:"server_downstream"`      // 服务器下行地址 (客户端用)
+	UpstreamPort         string       `json:"upstream_port"`          // 服务端上行监听端口
+	DownstreamPort       string       `json:"downstream_port"`        // 服务端下行监听端口
+	BackendAddr          string       `json:"backend_addr"`           // 服务端后端UDP地址
+	ReconnectInterval    int          `json:"reconnect_interval"`     // TCP重连初始间隔（秒）
+	ReconnectMaxInterval int          `json:"reconnect_max_interval"` // TCP最大重连间隔（秒）
+	ReconnectJitterMs    int          `json:"reconnect_jitter_ms"`    // TCP重连抖动（毫秒）
+	SessionTimeout       int          `json:"session_timeout"`        // UDP会话超时（秒）
+	BufferSize           int          `json:"buffer_size"`            // 每条 lane 的 TCP 读缓冲，同时是每方向发送队列的字节上限
+	MaxPacketSize        int          `json:"max_packet_size"`        // 本端接受的最大UDP包
+	LogLevel             string       `json:"log_level"`              // 日志级别 debug/info/warn/error
+	UpstreamCrypto       CryptoConfig `json:"upstream_crypto"`        // 上行加密配置
+	DownstreamCrypto     CryptoConfig `json:"downstream_crypto"`      // 下行加密配置
 }
 
 // Load 加载配置文件
@@ -73,21 +55,6 @@ func Load(filename string) (*Config, error) {
 
 // setDefaults 设置默认值
 func setDefaults(config *Config) {
-	// 性能关键参数全部固定内置，避免用户侧误配置导致吞吐/稳定性波动。
-	config.UpstreamQueueSize = 8192
-	config.UpstreamBatchMaxPackets = 256
-	config.UpstreamBatchMaxBytes = 4 * 1024 * 1024
-	config.UpstreamBatchMaxDelayMs = 0
-	config.UpstreamStripeEnabled = false
-	config.UpstreamReorderWindow = 128
-	config.UpstreamReorderHoldMs = 3
-	config.UpstreamLaneCount = 4
-	config.DownstreamLaneCount = 4
-	config.DownstreamBatchMaxPackets = 128
-	config.DownstreamBatchMaxBytes = 512 * 1024
-	config.DownstreamBatchMaxDelayMs = 1
-	config.HeartbeatIntervalMs = 1000
-
 	if config.ReconnectInterval <= 0 {
 		config.ReconnectInterval = 1
 	}

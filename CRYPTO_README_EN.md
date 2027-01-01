@@ -72,13 +72,17 @@ Matching is directional. Upstream and downstream do not need to use the same cip
 
 ## Implementation Notes
 
-- AEAD modes use a random nonce per packet.
+- For every TCP connection both ends contribute a 32-byte random salt; together with the configured password it is expanded with HKDF-SHA256 into a key for that connection and direction. Nonces are counters and are not sent on the wire.
+  - v1 used a static key with a random nonce per packet. With 96-bit random nonces AES-GCM leaves its safety margin after about 2^32 packets, a little over an hour at one million packets per second.
+  - Recorded connections cannot be replayed because the peer's salt differs every time.
+- Several datagrams share one encrypted record; session IDs and sequence numbers are protected as well.
 - Encryption/decryption state is independent per direction.
+- The password is still turned into the master key with a single SHA-256, not a slow hash. Use a long random password, for example `openssl rand -base64 32`.
 - Missing required password fails fast at cipher initialization.
 
 ## Common Errors
 
 - `unsupported cipher type`: invalid cipher name.
 - `password required`: missing password for a required cipher.
-- frequent decrypt failures after connect: direction-mismatched cipher or password.
+- `handshake rejected` / `handshake failed`: cipher or password differs for that direction. Mismatches are reported while connecting instead of surfacing as decrypt failures later.
 - one-way traffic only: verify downstream crypto alignment first.
