@@ -208,8 +208,10 @@ func (g *governor) update(now time.Time, l *laneShare, prev, cur tcpopt.Info, ba
 		if queued > g.threshold(rate) && rate >= govMinRate {
 			g.congested = now
 		}
-		if now.Sub(g.congested) > max(lossSettle, 4*g.minRTT) {
-			decay := math.Exp2(-dt.Seconds() / lossHalfLife.Seconds())
+		decay := math.Exp2(-dt.Seconds() / lossHalfLife.Seconds())
+		if now.Sub(g.congested) <= max(lossSettle, 4*g.minRTT) {
+			g.lossR *= decay // 排队期间无法测量，旧结论逐渐失效，以免一直沿用而无从纠正
+		} else {
 			g.lossR = g.lossR*decay + float64(g.retrans)
 			g.lossS = g.lossS*decay + float64(g.segs)
 		}
@@ -408,7 +410,7 @@ func (g *governor) step(now time.Time, rate float64, queued time.Duration) {
 		}
 	}
 	// 数 Gbps 且有丢包时，瓶颈多半是处理器而不是链路，RTT 的波动也主要来自调度，不能据此判断排队
-	if max(rate, g.base) > govMaxLossy && g.lossRate() > lossLeave {
+	if max(rate, g.base) > govMaxLossy && g.lossRate() > lossEnter/2 {
 		g.cap, g.base, g.seen, g.drain, g.probe, g.pulse, g.coarse = 0, 0, 0, 0, 0, 0, false
 		return
 	}
