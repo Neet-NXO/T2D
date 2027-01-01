@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"t2d/internal/config"
 	"t2d/internal/lane"
 	"t2d/internal/reorder"
 	"t2d/internal/tcpopt"
@@ -141,7 +142,7 @@ func HoldFor(rtt time.Duration) time.Duration {
 func (r *Receiver) Run(c *lane.Conn, data func(kind wire.Kind, session uint32, items []reorder.Item)) error {
 	errc := make(chan error, 1)
 	go func() { errc <- c.PingLoop() }()
-	rerr := c.ReadLoop(lane.Receiver{Data: data, RTT: r.ObserveRTT})
+	rerr := c.ReadLoop(lane.Receiver{Data: data, RTT: r.ObserveRTT, Buffer: config.TCPBuffer()})
 	werr := <-errc
 	return firstCause(rerr, werr)
 }

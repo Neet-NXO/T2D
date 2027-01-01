@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -37,13 +39,25 @@ var (
 	taps = map[group]*tap{}
 )
 
+// tap 是一组连接共用的旁路读取器。多核机器上开多个套接字，由内核按流哈希分发（PACKET_FANOUT），
+// 同一条连接始终落在同一个协程上；万兆流量下单个协程来不及解码。
 type tap struct {
 	g     group
-	f     *os.File
-	rc    syscall.RawConn
+	socks []*os.File
 	mu    sync.RWMutex
 	flows map[key]Handler
 }
+
+func (t *tap) close() {
+	for _, f := range t.socks {
+		f.Close()
+	}
+}
+
+// maxReaders 是单个 tap 的最大读取协程数。
+const maxReaders = 4
+
+var fanoutID atomic.Uint32
 
 // Attach 开始旁路读取一条连接，返回的函数用于停止。
 func Attach(f Flow, h Handler) (detach func(), err error) {
@@ -56,7 +70,6 @@ func Attach(f Flow, h Handler) (detach func(), err error) {
 			return nil, err
 		}
 		taps[g] = t
-		go t.run()
 	}
 	t.mu.Lock()
 	t.flows[k] = h
@@ -74,7 +87,7 @@ func Attach(f Flow, h Handler) (detach func(), err error) {
 			t.mu.Unlock()
 			if empty && taps[g] == t {
 				delete(taps, g)
-				t.f.Close()
+				t.close()
 			}
 		})
 	}, nil
@@ -146,6 +159,30 @@ func filter(g group) []unix.SockFilter {
 }
 
 func open(g group) (*tap, error) {
+	t := &tap{g: g, flows: map[key]Handler{}}
+	readers := min(maxReaders, runtime.GOMAXPROCS(0))
+	id := int(fanoutID.Add(1)+uint32(os.Getpid())) & 0xffff
+	for i := 0; i < readers; i++ {
+		f, err := openSocket(g, id, readers > 1)
+		if err != nil {
+			if i > 0 {
+				break // 分流不可用时退回单个读取器
+			}
+			return nil, err
+		}
+		rc, err := f.SyscallConn()
+		if err != nil {
+			f.Close()
+			t.close()
+			return nil, err
+		}
+		t.socks = append(t.socks, f)
+		go t.run(rc)
+	}
+	return t, nil
+}
+
+func openSocket(g group, id int, fanout bool) (*os.File, error) {
 	proto := uint16(unix.ETH_P_IP)
 	if g.v6 {
 		proto = unix.ETH_P_IPV6
@@ -167,13 +204,13 @@ func open(g group) (*tap, error) {
 		unix.Close(fd)
 		return nil, os.NewSyscallError("bind", err)
 	}
-	f := os.NewFile(uintptr(fd), "t2d-sniff")
-	rc, err := f.SyscallConn()
-	if err != nil {
-		f.Close()
-		return nil, err
+	if fanout {
+		if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_FANOUT, id|unix.PACKET_FANOUT_HASH<<16); err != nil {
+			unix.Close(fd)
+			return nil, os.NewSyscallError("packet fanout", err)
+		}
 	}
-	return &tap{g: g, f: f, rc: rc, flows: map[key]Handler{}}, nil
+	return os.NewFile(uintptr(fd), "t2d-sniff"), nil
 }
 
 type mmsghdr struct {
@@ -181,7 +218,7 @@ type mmsghdr struct {
 	n   uint32
 }
 
-func (t *tap) run() {
+func (t *tap) run(rc syscall.RawConn) {
 	mem := make([]byte, slots*slotSize)
 	hdrs := make([]mmsghdr, slots)
 	iovs := make([]unix.Iovec, slots)
@@ -207,7 +244,7 @@ func (t *tap) run() {
 	}
 	var touched []Handler
 	for {
-		if err := t.rc.Read(recv); err != nil {
+		if err := rc.Read(recv); err != nil {
 			return
 		}
 		if errno != 0 {

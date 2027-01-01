@@ -22,6 +22,12 @@ func LossTolerant() bool { return false }
 // SetUnsentLimit 在非 Linux 平台上无操作。
 func SetUnsentLimit(syscall.RawConn, int) {}
 
+// SetReceiveBuffer 在非 Linux 平台上无操作。
+func SetReceiveBuffer(syscall.RawConn, int) bool { return false }
+
+// Unread 在非 Linux 平台上不可用。
+func Unread(syscall.RawConn) int { return 0 }
+
 // SetPacing 在非 Linux 平台上无操作。
 func SetPacing(syscall.RawConn, uint64) {}
 

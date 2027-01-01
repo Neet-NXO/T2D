@@ -25,6 +25,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"t2d/internal/bufpool"
 	"t2d/internal/udpio"
 )
 
@@ -60,8 +61,7 @@ type receiver struct {
 	MaxSeq                         uint64
 	first, last                    int64
 	lat                            []int64
-	seen                           map[uint64]struct{}
-	stride                         uint64
+	perSec                         []uint64
 }
 
 func (r *receiver) add(p []byte, now int64) {
@@ -72,6 +72,11 @@ func (r *receiver) add(p []byte, now int64) {
 	r.last = now
 	r.Packets++
 	r.Bytes += uint64(len(p))
+	sec := int((now - r.first) / 1e9)
+	for len(r.perSec) <= sec {
+		r.perSec = append(r.perSec, 0)
+	}
+	r.perSec[sec] += uint64(len(p))
 	if seq > r.MaxSeq {
 		r.MaxSeq = seq
 	} else {
@@ -94,6 +99,9 @@ type result struct {
 	LatP95    float64 `json:"lat_p95_ms"`
 	LatP99    float64 `json:"lat_p99_ms"`
 	LatMax    float64 `json:"lat_max_ms"`
+	// Series 是每秒吞吐（Mbps）；Steady 是去掉前 2 秒起步阶段后的平均值。
+	Series []int   `json:"series,omitempty"`
+	Steady float64 `json:"steady_mbps"`
 }
 
 func pct(v []int64, q float64) float64 {
@@ -120,6 +128,18 @@ func (r *receiver) result(dir string, sent uint64) result {
 		res.Kpps = float64(r.Packets) / d * 1e6
 	}
 	fill(&res, r.lat)
+	n, sum := 0, 0
+	for i, b := range r.perSec {
+		mbps := int(b * 8 / 1e6)
+		res.Series = append(res.Series, mbps)
+		if i >= 2 && i < len(r.perSec)-1 { // 最后一秒通常不完整
+			sum += mbps
+			n++
+		}
+	}
+	if res.Steady = res.Mbps; n > 0 {
+		res.Steady = float64(sum) / float64(n)
+	}
 	return res
 }
 
@@ -185,7 +205,7 @@ func server(args []string) {
 	r := &receiver{}
 	var lastStart uint64
 	for {
-		_, err := rx.Read(func(p []byte, from netip.AddrPort) {
+		_, err := rx.Read(func(p []byte, from netip.AddrPort, _ *bufpool.Chunk) {
 			if len(p) < minSize {
 				return
 			}
@@ -262,7 +282,7 @@ func client(args []string) {
 	go func() {
 		rx := c.NewRx()
 		for {
-			_, err := rx.Read(func(p []byte, _ netip.AddrPort) {
+			_, err := rx.Read(func(p []byte, _ netip.AddrPort, _ *bufpool.Chunk) {
 				if len(p) < minSize {
 					return
 				}
@@ -353,7 +373,7 @@ func echo(c *udpio.Conn, size int, pps float64, dur time.Duration) {
 	go func() {
 		rx := c.NewRx()
 		for {
-			_, err := rx.Read(func(p []byte, _ netip.AddrPort) {
+			_, err := rx.Read(func(p []byte, _ netip.AddrPort, _ *bufpool.Chunk) {
 				if len(p) < minSize || p[4] != kindEcho {
 					return
 				}

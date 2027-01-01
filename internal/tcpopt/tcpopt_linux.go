@@ -73,6 +73,25 @@ func SetUnsentLimit(c syscall.RawConn, bytes int) {
 	})
 }
 
+// SetReceiveBuffer 设置接收缓冲，返回是否有权限突破 net.core.rmem_max。
+func SetReceiveBuffer(c syscall.RawConn, bytes int) bool {
+	ok := false
+	_ = c.Control(func(fd uintptr) {
+		ok = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, bytes) == nil
+		// 手动设置缓冲不会更新内核的 window_clamp；它一旦在小缓冲时被压低，窗口就再也涨不上去。
+		// 放开它，让窗口只受缓冲大小约束。
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, 1<<30)
+	})
+	return ok
+}
+
+// Unread 返回已按序到达、但应用尚未读取的字节数。
+func Unread(c syscall.RawConn) int {
+	n := 0
+	_ = c.Control(func(fd uintptr) { n, _ = unix.IoctlGetInt(int(fd), unix.SIOCINQ) })
+	return n
+}
+
 // SetPacing 限制连接的最大发送速率（字节/秒），0 表示不限制。
 func SetPacing(c syscall.RawConn, rate uint64) {
 	v := -1

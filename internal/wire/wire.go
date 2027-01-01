@@ -184,28 +184,34 @@ func ParseHelloAck(b []byte) (*HelloAck, error) {
 	return &HelloAck{Caps: b[5], Lanes: binary.BigEndian.Uint16(b[6:])}, nil
 }
 
+const pingSize = 20
+
 // Ping 是保活帧载荷：业务方向上由发送端上报 RTT，反方向上由接收端上报冗余解码情况。
 type Ping struct {
 	RTTMicros uint32
 	Seen      uint32 // 旁路识别出的分片数
 	Passed    uint32 // 按序走完的块数
 	Late      uint32 // 其中必须等待重传的块数
+	Busy      bool   // 本端 CPU 饱和，请对端暂停发送冗余
 }
 
 // Marshal 编码保活载荷。
 func (p *Ping) Marshal() []byte {
-	b := make([]byte, 16)
+	b := make([]byte, pingSize)
 	binary.BigEndian.PutUint32(b[0:], p.RTTMicros)
 	binary.BigEndian.PutUint32(b[4:], p.Seen)
 	binary.BigEndian.PutUint32(b[8:], p.Passed)
 	binary.BigEndian.PutUint32(b[12:], p.Late)
+	if p.Busy {
+		b[16] = 1
+	}
 	return b
 }
 
 // ParsePing 解码保活载荷。
 func ParsePing(b []byte) (p Ping, ok bool) {
-	if len(b) < 16 {
+	if len(b) < pingSize {
 		return p, false
 	}
-	return Ping{binary.BigEndian.Uint32(b), binary.BigEndian.Uint32(b[4:]), binary.BigEndian.Uint32(b[8:]), binary.BigEndian.Uint32(b[12:])}, true
+	return Ping{binary.BigEndian.Uint32(b), binary.BigEndian.Uint32(b[4:]), binary.BigEndian.Uint32(b[8:]), binary.BigEndian.Uint32(b[12:]), b[16] != 0}, true
 }

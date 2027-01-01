@@ -64,7 +64,7 @@ func TestHandshakeMessages(t *testing.T) {
 	if _, err := ParseHello(nil); err == nil {
 		t.Fatal("empty hello accepted")
 	}
-	p := Ping{1, 2, 3, 4}
+	p := Ping{1, 2, 3, 4, true}
 	if gp, ok := ParsePing(p.Marshal()); !ok || gp != p {
 		t.Fatalf("ping %+v", gp)
 	}

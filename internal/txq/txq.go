@@ -32,6 +32,13 @@ const (
 	reinjectFresh = int64(200 * time.Millisecond)
 	expressStale  = int64(500 * time.Millisecond)
 	minBacklogCap = 512 << 10
+	// capTime / maxBacklogCap：字节上限按实际速率放宽到这么长时间的数据量。固定的几 MB 在万兆下只有 3ms，
+	// 一次正常的突发就会溢出；真正约束时延的是 CoDel 与陈旧丢弃，字节上限只负责兜底内存。
+	capTime       = 0.02
+	maxBacklogCap = 64 << 20
+	// commitBytes 是批次自动提交的阈值。UDP GRO 一次系统调用可读出数 MB，
+	// 若处理完整批才提交，lane 会先空等再被瞬间塞满。
+	commitBytes = 128 << 10
 )
 
 // Packet 是一次出队的结果。
@@ -44,9 +51,9 @@ type Packet struct {
 }
 
 type entry struct {
-	c  *bufpool.Chunk
-	n  int
-	ts int64
+	c    *bufpool.Chunk
+	data []byte
+	ts   int64
 }
 
 // fifo 是可增长的环形队列。
@@ -67,7 +74,7 @@ func (f *fifo) push(e entry) {
 	}
 	f.buf[(f.head+f.count)&(len(f.buf)-1)] = e
 	f.count++
-	f.bytes += e.n
+	f.bytes += len(e.data)
 }
 
 func (f *fifo) front() *entry { return &f.buf[f.head] }
@@ -77,7 +84,7 @@ func (f *fifo) pop() entry {
 	f.buf[f.head] = entry{}
 	f.head = (f.head + 1) & (len(f.buf) - 1)
 	f.count--
-	f.bytes -= e.n
+	f.bytes -= len(e.data)
 	return e
 }
 
@@ -171,6 +178,7 @@ func (q *Queue) SetPath(rtt time.Duration, lossy bool) {
 type Batch struct {
 	q     *Queue
 	items []batchItem
+	bytes int
 }
 
 type batchItem struct {
@@ -182,11 +190,19 @@ type batchItem struct {
 // NewBatch 创建提交批次。
 func (q *Queue) NewBatch() *Batch { return &Batch{q: q} }
 
-// Add 复制一个数据报到批次中。
-func (b *Batch) Add(f *Flow, data []byte) {
-	c := bufpool.Get(len(data))
-	n := copy(c.Bytes(), data)
-	b.items = append(b.items, batchItem{f: f, e: entry{c: c, n: n}, x: Reorderable(data)})
+// Add 把一个数据报加入批次；累积到一定字节数会自动提交。
+// owner 非 nil 时直接引用它所拥有的内存，否则复制一份。
+func (b *Batch) Add(f *Flow, data []byte, owner *bufpool.Chunk) {
+	if owner != nil {
+		owner.Retain(1)
+	} else {
+		owner = bufpool.Get(len(data))
+		data = owner.Bytes()[:copy(owner.Bytes(), data)]
+	}
+	b.items = append(b.items, batchItem{f: f, e: entry{c: owner, data: data}, x: Reorderable(data)})
+	if b.bytes += len(data); b.bytes >= commitBytes {
+		b.Commit()
+	}
 }
 
 // Commit 提交批次并在需要时唤醒空闲 lane。
@@ -209,19 +225,20 @@ func (b *Batch) Commit() {
 		} else {
 			it.f.bulk.push(it.e)
 		}
-		q.bytes += it.e.n
+		q.bytes += len(it.e.data)
 		if !it.f.active {
 			it.f.active = true
 			it.f.deficit = drrQuantum
 			q.active = append(q.active, it.f)
 		}
 	}
-	for q.bytes > q.capacity && q.shedLocked() {
+	limit := max(q.capacity, min(int(q.rate*capTime), maxBacklogCap))
+	for q.bytes > limit && q.shedLocked() {
 	}
 	q.wakeLocked(nil)
 	q.mu.Unlock()
 	clear(b.items)
-	b.items = b.items[:0]
+	b.items, b.bytes = b.items[:0], 0
 }
 
 // Reorderable 判断数据报是否可以走快速通道（允许与同会话其它包乱序）。
@@ -256,7 +273,7 @@ func (q *Queue) shedLocked() bool {
 
 func (q *Queue) discardLocked(f *fifo) {
 	e := f.pop()
-	q.bytes -= e.n
+	q.bytes -= len(e.data)
 	e.c.Release()
 	q.Stats.Dropped.Add(1)
 }
@@ -443,11 +460,11 @@ func (q *Queue) takeLocked(s *Slot, out []Packet, maxBytes int) []Packet {
 			}
 			e := f.express.pop()
 			f.xseq++
-			out = append(out, Packet{Kind: wire.KindExpress, Session: f.session, Seq: f.xseq, Data: e.c.Bytes()[:e.n], chunk: e.c})
-			q.bytes -= e.n
-			xbudget -= e.n
-			budget -= e.n
-			taken += e.n
+			out = append(out, Packet{Kind: wire.KindExpress, Session: f.session, Seq: f.xseq, Data: e.data, chunk: e.c})
+			q.bytes -= len(e.data)
+			xbudget -= len(e.data)
+			budget -= len(e.data)
+			taken += len(e.data)
 		}
 	}
 	// 有序数据：会话间 DRR。
@@ -461,11 +478,11 @@ func (q *Queue) takeLocked(s *Slot, out []Packet, maxBytes int) []Packet {
 			}
 			e := f.bulk.pop()
 			f.seq++
-			out = append(out, Packet{Kind: wire.KindData, Session: f.session, Seq: f.seq, Data: e.c.Bytes()[:e.n], chunk: e.c})
-			q.bytes -= e.n
-			budget -= e.n
-			taken += e.n
-			f.deficit -= e.n
+			out = append(out, Packet{Kind: wire.KindData, Session: f.session, Seq: f.seq, Data: e.data, chunk: e.c})
+			q.bytes -= len(e.data)
+			budget -= len(e.data)
+			taken += len(e.data)
+			f.deficit -= len(e.data)
 		}
 		if f.bulk.count == 0 {
 			if f.express.count > 0 && len(q.active) == 1 {
@@ -576,12 +593,12 @@ func (q *Queue) CloseFlow(f *Flow) {
 	f.closed = true
 	for f.bulk.count > 0 {
 		e := f.bulk.pop()
-		q.bytes -= e.n
+		q.bytes -= len(e.data)
 		e.c.Release()
 	}
 	for f.express.count > 0 {
 		e := f.express.pop()
-		q.bytes -= e.n
+		q.bytes -= len(e.data)
 		e.c.Release()
 	}
 }

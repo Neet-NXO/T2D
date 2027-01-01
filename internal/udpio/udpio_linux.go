@@ -11,6 +11,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"t2d/internal/bufpool"
 )
 
 // mmsghdr 对应内核 struct mmsghdr；尾部填充由 Go 的对齐规则自动补齐。
@@ -43,7 +45,7 @@ func (c *Conn) init(bufferSize int) {
 // ---------------------------------------------------------------- 接收
 
 type rxBatch struct {
-	mem   []byte
+	slots [rxSlots]*bufpool.Chunk
 	hdrs  [rxSlots]mmsghdr
 	iovs  [rxSlots]unix.Iovec
 	names [rxSlots]unix.RawSockaddrInet6
@@ -52,9 +54,8 @@ type rxBatch struct {
 
 // 接收批次较大，空闲会话不应占用；因此用池共享，只有真正有数据时才持有。
 var rxPool = sync.Pool{New: func() any {
-	b := &rxBatch{mem: make([]byte, rxSlots*rxSlotSize)}
+	b := &rxBatch{}
 	for i := range b.hdrs {
-		b.iovs[i].Base = &b.mem[i*rxSlotSize]
 		b.iovs[i].SetLen(rxSlotSize)
 		h := &b.hdrs[i].hdr
 		h.Iov = &b.iovs[i]
@@ -65,11 +66,21 @@ var rxPool = sync.Pool{New: func() any {
 	return b
 }}
 
+// slot 返回第 i 个接收槽，必要时补充新的缓冲块。
+func (b *rxBatch) slot(i int) *bufpool.Chunk {
+	if b.slots[i] == nil {
+		b.slots[i] = bufpool.Get(rxSlotSize)
+		b.iovs[i].Base = &b.slots[i].Bytes()[0]
+	}
+	return b.slots[i]
+}
+
 // Rx 是单个读协程使用的接收状态，不可并发使用。
 type Rx struct {
 	c   *Conn
 	b   *rxBatch
 	n   int
+	avg int // 最近的平均消息大小，用于决定下一批读多少条
 	err error
 	fn  func(fd uintptr) bool
 }
@@ -83,14 +94,16 @@ func (c *Conn) NewRx() *Rx {
 
 func (r *Rx) recv(fd uintptr) bool {
 	b := rxPool.Get().(*rxBatch)
-	for i := range b.hdrs {
+	want := min(max(rxBudget/max(r.avg, 1), 4), rxSlots)
+	for i := 0; i < want; i++ {
+		b.slot(i)
 		h := &b.hdrs[i].hdr
 		h.Namelen = unix.SizeofSockaddrInet6
 		h.SetControllen(oobSize)
 	}
 	for {
 		n, _, e := unix.Syscall6(unix.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&b.hdrs[0])),
-			rxSlots, unix.MSG_DONTWAIT, 0, 0)
+			uintptr(want), unix.MSG_DONTWAIT, 0, 0)
 		switch e {
 		case 0:
 			r.b, r.n, r.err = b, int(n), nil
@@ -117,25 +130,36 @@ func (r *Rx) Read(fn PacketFunc) (int, error) {
 	if r.err != nil {
 		return 0, r.err
 	}
-	count := 0
+	count, total := 0, 0
 	b := r.b
 	for i := 0; i < r.n; i++ {
 		m := &b.hdrs[i]
-		data := b.mem[i*rxSlotSize : i*rxSlotSize+int(m.n)]
+		chunk := b.slots[i]
+		data := chunk.Bytes()[:m.n]
+		total += len(data)
 		from := parseSockaddr(&b.names[i], m.hdr.Namelen)
 		seg := groSegment(b.oobs[i][:], int(m.hdr.Controllen))
 		if seg <= 0 || seg >= len(data) {
-			fn(data, from)
+			fn(data, from, nil)
 			count++
 			continue
 		}
+		owner := chunk
+		if len(data) < rxShareMin {
+			owner = nil
+		}
 		for len(data) > 0 {
 			l := min(seg, len(data))
-			fn(data[:l:l], from)
+			fn(data[:l:l], from, owner)
 			data = data[l:]
 			count++
 		}
+		if owner != nil && owner.Shared() { // 已被引用：放手，下次补一块新的
+			owner.Release()
+			b.slots[i] = nil
+		}
 	}
+	r.avg = total / max(r.n, 1)
 	r.b = nil
 	rxPool.Put(b)
 	return count, nil

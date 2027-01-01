@@ -123,6 +123,91 @@ func TestWindowGrowth(t *testing.T) {
 	h.expect(t, want...)
 }
 
+// 回归：万兆链路上一次外层重传期间会积压数万个包，窗口不得溢出作废；补齐后必须全部按序送达。
+func TestLargeGapAtHighRate(t *testing.T) {
+	const n = 100000
+	h := newHarness(time.Hour)
+	h.push(0)
+	c := bufpool.Get(4)
+	c.Retain(n)
+	for i := uint32(2); i <= n; i++ {
+		h.Push([]Item{{Seq: i, Data: c.Bytes()[:4], Ref: c}})
+	}
+	h.expect(t, 0)
+	h.push(1)
+	if len(h.got) != n || h.stats.Skipped.Load() != 0 {
+		t.Fatalf("delivered %d of %d, skipped %d", len(h.got), n, h.stats.Skipped.Load())
+	}
+	h.got = h.got[:0]
+	h.push(n-40000, 5) // 扩大后的去重窗口仍能识别很早之前投递过的序号
+	h.expect(t)
+}
+
+func TestHeldBytesAreBounded(t *testing.T) {
+	h := newHarness(time.Hour)
+	h.push(0)
+	c := bufpool.Get(64 << 10)
+	for i := uint32(2); i < 2+2*uint32(maxHeld/(64<<10)); i++ {
+		c.Retain(1)
+		h.Push([]Item{{Seq: i, Data: c.Bytes()[:64<<10], Ref: c}})
+	}
+	if h.heldB > maxHeld || len(h.got) == 0 {
+		t.Fatalf("held %d bytes, delivered %d", h.heldB, len(h.got))
+	}
+}
+
+// 回归：写出跟不上时，提交方必须等待，待写出的数据量有上限。
+func TestSlowConsumerAppliesBackpressure(t *testing.T) {
+	var hold atomic.Int64
+	var st Stats
+	var delivered atomic.Int64
+	release := make(chan struct{})
+	b := New(func(p [][]byte) { <-release; delivered.Add(int64(len(p))) }, &hold, &st)
+	c := bufpool.Get(64 << 10)
+	const batch, total = 16, 1024
+	var pushed atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for l := uint32(0); l < 2; l++ { // 两条 lane 交替提交
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for s := uint32(0); s < total/batch; s++ {
+					if s%2 != l {
+						continue
+					}
+					items := make([]Item, batch)
+					c.Retain(batch)
+					for i := range items {
+						items[i] = Item{Seq: s*batch + uint32(i), Data: c.Bytes()[:64<<10], Ref: c}
+					}
+					b.PushExpress(items)
+					pushed.Add(batch)
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if n := pushed.Load() * 64 << 10; n > 3*maxOut {
+		t.Fatalf("%d bytes accepted while the consumer is stuck", n)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("producers never resumed")
+	}
+	for i := 0; i < 100 && delivered.Load() != total; i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if delivered.Load() != total {
+		t.Fatalf("delivered %d of %d", delivered.Load(), total)
+	}
+}
+
 // 多条 lane 并发提交：不丢、不重、严格有序。
 func TestConcurrentLanes(t *testing.T) {
 	const total, lanes = 40000, 6

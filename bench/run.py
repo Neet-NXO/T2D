@@ -15,6 +15,8 @@
 import argparse, json, os, re, shutil, signal, statistics, subprocess, sys, tempfile, time
 
 CLI, SRV = "t2dcli", "t2dsrv"
+LANC, LANS = "t2dlanc", "t2dlans"  # 万兆测试中 T2D 两侧的“局域网主机”
+CL, SL = "10.73.0", "10.74.0"
 A, B = "10.71.0.1", "10.71.0.2"
 WA, WB = "10.72.0.1", "10.72.0.2"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,10 +71,11 @@ class Env:
             sh(f"ip link add v-cli netns {CLI} type veth peer name v-srv netns {SRV}")
             devs = ("v-cli", "v-srv")
         else:
+            gso = link.get("rate", 0) >= 2000  # 逐包仿真在 2Gbps 以上会先耗尽 CPU
             prof = ",".join(f"{k}={v}" for k, v in link.items() if k not in ("up", "down"))
             up = ",".join(filter(None, [prof] + [f"{k}={v}" for k, v in link.get("up", {}).items()]))
             down = ",".join(filter(None, [prof] + [f"{k}={v}" for k, v in link.get("down", {}).items()]))
-            self.emu = self.spawn([f"{bindir}/linkem", "-a", "emu-a", "-b", "emu-b", "-ab", up, "-ba", down], out="linkem")
+            self.emu = self.spawn([f"{bindir}/linkem", "-a", "emu-a", "-b", "emu-b", "-ab", up, "-ba", down] + (["-gso"] if gso else []), out="linkem")
             time.sleep(0.3)
             sh(f"ip link set emu-a netns {CLI}")
             sh(f"ip link set emu-b netns {SRV}")
@@ -83,6 +86,7 @@ class Env:
             for k, v in (("tcp_congestion_control", outer_cc), ("tcp_rmem", tcp_rmem), ("tcp_wmem", tcp_wmem)):
                 sh(["ip", "netns", "exec", ns, "sysctl", "-qw", f"net.ipv4.{k}={v}"])
         self.t2d = None
+        self.app = (CLI, SRV)  # 内层业务两端所在的命名空间
 
     def spawn(self, cmd, ns=None, out=None):
         if ns:
@@ -92,11 +96,11 @@ class Env:
         self.procs.append(p)
         return p
 
-    def start_t2d(self, binary, crypto="none", listen=f"127.0.0.1:51820"):
+    def start_t2d(self, binary, crypto="none", listen="127.0.0.1:51820", backend="127.0.0.1:51820"):
         c = {"type": crypto, "password": "" if crypto in ("none", "xor") else "bench-password"}
         common = {"session_timeout": 300, "buffer_size": 4194304, "log_level": "info",
                   "upstream_crypto": c, "downstream_crypto": c}
-        srv = {"mode": "server", "upstream_port": "0.0.0.0:9001", "downstream_port": "0.0.0.0:9002", "backend_addr": "127.0.0.1:51820",
+        srv = {"mode": "server", "upstream_port": "0.0.0.0:9001", "downstream_port": "0.0.0.0:9002", "backend_addr": backend,
                "reconnect_interval": 5, "max_packet_size": 65536, **common}
         cli = {"mode": "client", "listen_addr": listen, "server_upstream": f"{B}:9001", "server_downstream": f"{B}:9002",
                "reconnect_interval": 1, "reconnect_max_interval": 16, "reconnect_jitter_ms": 250, "max_packet_size": 1500, **common}
@@ -140,6 +144,57 @@ class Env:
         if json.loads(out)["received"] == 0:
             raise RuntimeError("wireguard not reachable")
 
+    def start_lan(self):
+        """在 T2D 两侧各接一台“局域网主机”。"""
+        for ns, lan, net in ((CLI, LANC, CL), (SRV, LANS, SL)):
+            sh(f"ip netns add {lan}")
+            sh(f"ip link add lan0 netns {ns} type veth peer name eth0 netns {lan}")
+            for n, dev, ip in ((ns, "lan0", f"{net}.1"), (lan, "eth0", f"{net}.2")):
+                # 关闭隧道分段卸载：否则 veth 会把 64KB 的 VXLAN 聚合包原样交给对端，而真实网卡收到的是一个个独立报文
+                sh(["ip", "netns", "exec", n, "ethtool", "-K", dev, "tx-udp_tnl-segmentation", "off", "tx-udp_tnl-csum-segmentation", "off"])
+                sh(f"ip -n {n} addr add {ip}/24 dev {dev}")
+                sh(f"ip -n {n} link set {dev} mtu 1500 txqueuelen 10000 up")
+            sh(f"ip -n {lan} link set lo up")
+            # 物理网卡默认带 GRO；veth 需要显式打开才会启用 NAPI 合并
+            sh(["ip", "netns", "exec", ns, "ethtool", "-K", "lan0", "gro", "on"])
+            # 同理，让内层校验和在出口处真正算好；否则用户态会读到未完成的校验和
+            sh(["ip", "netns", "exec", lan, "ethtool", "-K", "eth0", "tx", "off"])
+            for k in ("tcp_rmem", "tcp_wmem"):
+                sh(["ip", "netns", "exec", lan, "sysctl", "-qw", f"net.ipv4.{k}=4096 131072 {256 << 20}"])
+        self.app = (LANC, LANS)
+
+    def start_vxlan(self):
+        """用内核 VXLAN 充当内层隧道。wireguard-go 自身就跑不到万兆，会掩盖被测对象；VXLAN 不加密且由内核处理，开销小得多。
+
+        VXLAN 的回程目的端口由配置决定而不是跟随来源，因此先触发一次会话，再把 T2D 服务端的后端套接字端口写入 FDB。"""
+        for ns, net, ip, port in ((LANC, CL, WA, 4790), (LANS, SL, WB, 51820)):
+            sh(f"ip -n {ns} link add vx0 type vxlan id 7 local {net}.2 dstport {port} srcport {port} {port + 1} nolearning dev eth0")
+            sh(f"ip -n {ns} addr add {ip}/24 dev vx0")
+            sh(f"ip -n {ns} link set vx0 mtu 1420 txqueuelen 10000 up")
+        if not self.t2d:  # 参照：不经过 T2D，由中间主机直接路由
+            for a, b, net, gw, lan in ((CLI, SRV, SL, B, LANC), (SRV, CLI, CL, A, LANS)):
+                sh(["ip", "netns", "exec", a, "sysctl", "-qw", "net.ipv4.ip_forward=1"])
+                sh(f"ip -n {a} route add {net}.0/24 via {gw}")
+                sh(f"ip -n {lan} route add default via {(CL if lan == LANC else SL)}.1")
+            sh(["bridge", "-n", LANC, "fdb", "append", "00:00:00:00:00:00", "dev", "vx0", "dst", f"{SL}.2", "port", "51820"])
+            sh(["bridge", "-n", LANS, "fdb", "append", "00:00:00:00:00:00", "dev", "vx0", "dst", f"{CL}.2", "port", "4790"])
+            return
+        fdb = lambda ns, net, port: sh(["bridge", "-n", ns, "fdb", "append", "00:00:00:00:00:00", "dev", "vx0", "dst", f"{net}.1", "port", str(port)])
+        fdb(LANC, CL, 51820)
+        for _ in range(30):
+            subprocess.run(["ip", "netns", "exec", LANC, "bash", "-c", f"echo > /dev/udp/{WB}/9"], capture_output=True)
+            time.sleep(0.2)
+            out = sh(["ip", "netns", "exec", SRV, "ss", "-unH", "state", "established", "( dport = :51820 )"]).split()
+            if out:
+                break
+        else:
+            raise RuntimeError("t2d did not create a backend session")
+        fdb(LANS, SL, int(out[2].rsplit(":", 1)[1]))
+        self.spawn([f"{self.bin}/udpbench", "server", "-listen", f"{WB}:7000"], LANS, "ub-vx")
+        out = self.ns(LANC, [f"{self.bin}/udpbench", "client", "-to", f"{WB}:7000", "-dir", "up", "-mbps", "0.1", "-size", "100", "-dur", "200ms"], timeout=60)
+        if json.loads(out)["received"] == 0:
+            raise RuntimeError("vxlan not reachable")
+
     def usage(self):
         return [cpu(p.pid) for p in self.t2d] if self.t2d else [0, 0]
 
@@ -162,21 +217,25 @@ class Env:
         return sh(["ip", "netns", "exec", ns] + cmd, timeout=timeout)
 
     def iperf_server(self, bind):
-        p = self.spawn(["iperf3", "-s", "-J", "-B", bind], SRV, f"iperf-{bind}")
+        p = self.spawn(["iperf3", "-s", "-J", "-B", bind], self.app[1], f"iperf-{bind}")
         time.sleep(0.3)
         return p
 
-    def iperf(self, host, cc, dur=15, reverse=False, parallel=1, omit=3):
+    def iperf(self, host, cc, dur=15, reverse=False, parallel=1, omit=3, bidir=False):
         cmd = ["iperf3", "-c", host, "-C", cc, "-t", str(dur), "-O", str(omit), "-P", str(parallel), "-J", "--connect-timeout", "10000"]
-        if reverse:
+        if bidir:
+            cmd.append("--bidir")
+        elif reverse:
             cmd += ["-R", "--get-server-output"]
         try:
-            j = json.loads(self.ns(CLI, cmd, timeout=dur + omit + 40))
+            j = json.loads(self.ns(self.app[0], cmd, timeout=dur + omit + 40))
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as e:
             return {"mbps": 0.0, "error": str(e)[:200]}
         iv = [i["sum"]["bits_per_second"] / 1e6 for i in j["intervals"] if not i["sum"].get("omitted")]
         r = {"mbps": j["end"]["sum_received"]["bits_per_second"] / 1e6, "retrans": j["end"]["sum_sent"].get("retransmits", 0),
              "min_1s": min(iv), "stdev": statistics.pstdev(iv)}
+        if bidir:
+            r["mbps_reverse"] = j["end"]["sum_received_bidir_reverse"]["bits_per_second"] / 1e6
         sender = j.get("server_output_json", j) if reverse else j
         st = [s for i in sender.get("intervals", []) for s in i["streams"] if s.get("rtt")]
         if st:
@@ -185,7 +244,7 @@ class Env:
         return r
 
     def cleanup_ns(self):
-        for ns in (CLI, SRV):
+        for ns in (CLI, SRV, LANC, LANS):
             subprocess.run(f"ip netns pids {ns} 2>/dev/null | xargs -r kill -9; ip netns del {ns}", shell=True, capture_output=True)
 
     def close(self):
@@ -223,7 +282,7 @@ def udp_test(bindir, binary, crypto, direction, size=1420, mbps=0, dur=8, link=N
         u1 = e.usage()
         c = [b - a for a, b in zip(u0, u1)]
         gbit = r["received"] * size * 8 / 1e9
-        r.update(cpu_client_s=c[0], cpu_server_s=c[1], cpu_s_per_gbit=sum(c) / gbit if gbit else None, rss_mb=e.rss())
+        r.update(cpu_client_s=c[0], cpu_server_s=c[1], cpu_s_per_gbit=sum(c) / gbit if gbit else None, rss_mb=e.rss(), t2d_stats=e.t2d_stats())
         return r
 
 
@@ -258,6 +317,25 @@ def wg_test(bindir, binary, link, outer_cc, inner_cc, reverse=True, dur=15, cryp
             p = json.loads(out)
             r.update({f"probe_{k}": p[k] for k in ("loss_pct", "lat_p50_ms", "lat_p99_ms", "lat_max_ms")})
         u1 = e.usage()
+        r["cpu_s"] = sum(u1) - sum(u0)
+        r["rss_mb"] = e.rss()
+        r["t2d_stats"] = e.t2d_stats()
+        return r
+
+
+def vx_test(bindir, binary, link, inner_cc, outer_cc="cubic", reverse=True, dur=6, crypto="aes-128-gcm", parallel=4, bidir=False, **env):
+    """万兆场景：内层 TCP over VXLAN over T2D。内核缓冲放大到 256MB，避免内层 TCP 自身的窗口成为瓶颈。"""
+    env.setdefault("mem_max", 256 << 20)
+    with Env(bindir, link, outer_cc, **env) as e:
+        e.start_lan()
+        if binary:
+            e.start_t2d(binary, crypto, listen=f"{CL}.1:51820", backend=f"{SL}.2:51820")
+        e.start_vxlan()
+        e.iperf_server(WB)
+        u0, t0 = e.usage(), time.time()
+        r = e.iperf(WB, inner_cc, dur, reverse, parallel, omit=2, bidir=bidir)
+        u1 = e.usage()
+        r["cpu_cores"] = [round((b - a) / (time.time() - t0), 2) for a, b in zip(u0, u1)]
         r["cpu_s"] = sum(u1) - sum(u0)
         r["rss_mb"] = e.rss()
         r["t2d_stats"] = e.t2d_stats()

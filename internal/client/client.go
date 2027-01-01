@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"t2d/internal/bufpool"
 	"t2d/internal/config"
 	"t2d/internal/crypto"
 	"t2d/internal/lane"
@@ -95,7 +96,7 @@ func (c *Client) Start() error {
 	if err != nil {
 		return err
 	}
-	if c.udp, err = udpio.Listen(addr, config.SocketBuffer); err != nil {
+	if c.udp, err = udpio.Listen(addr, config.UDPBuffer); err != nil {
 		return err
 	}
 	logx.Infof("Client listening on UDP %s (gro=%v gso=%v)", c.cfg.ListenAddr, c.udp.GRO(), c.udp.GSO())
@@ -202,7 +203,7 @@ func (c *Client) maintainLane(role wire.Role, id int) {
 }
 
 func (c *Client) connect(addr string, suite *crypto.Suite, role wire.Role, id int) (*lane.Conn, *wire.HelloAck, error) {
-	d := net.Dialer{Timeout: config.DialTimeout, KeepAlive: config.KeepAlive, Control: tcpopt.Control(config.SocketBuffer)}
+	d := net.Dialer{Timeout: config.DialTimeout, KeepAlive: config.KeepAlive, Control: tcpopt.Control(config.TCPBuffer())}
 	d.SetMultipathTCP(false)
 	nc, err := d.DialContext(c.ctx, "tcp", addr)
 	if err != nil {
@@ -276,7 +277,7 @@ func (c *Client) readUDP() {
 	for {
 		now := time.Now().UnixNano()
 		packets, bytes = 0, 0
-		_, err := rx.Read(func(p []byte, from netip.AddrPort) {
+		_, err := rx.Read(func(p []byte, from netip.AddrPort, owner *bufpool.Chunk) {
 			packets++
 			bytes += len(p)
 			if len(p) > c.cfg.MaxPacketSize {
@@ -287,7 +288,7 @@ func (c *Client) readUDP() {
 			if last == nil || from != lastFrom || last.dead.Load() {
 				last, lastFrom = c.sessionFor(from), from
 			}
-			batch.Add(last.flow, p)
+			batch.Add(last.flow, p, owner)
 			last.last.Store(now)
 		})
 		batch.Commit()

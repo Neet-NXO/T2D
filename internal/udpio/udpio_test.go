@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"t2d/internal/bufpool"
 )
 
 func listen(t *testing.T) (*Conn, netip.AddrPort) {
@@ -23,7 +25,7 @@ func collect(t *testing.T, c *Conn, n int) (pkts [][]byte, from netip.AddrPort) 
 	_ = c.UDPConn().SetReadDeadline(time.Now().Add(3 * time.Second))
 	rx := c.NewRx()
 	for len(pkts) < n {
-		if _, err := rx.Read(func(p []byte, f netip.AddrPort) {
+		if _, err := rx.Read(func(p []byte, f netip.AddrPort, _ *bufpool.Chunk) {
 			pkts = append(pkts, append([]byte{}, p...))
 			from = f
 		}); err != nil {
@@ -99,7 +101,7 @@ func TestConnectedSocketSurvivesRefused(t *testing.T) {
 func TestReadReturnsClosed(t *testing.T) {
 	c, _ := listen(t)
 	time.AfterFunc(20*time.Millisecond, func() { c.Close() })
-	if _, err := c.NewRx().Read(func([]byte, netip.AddrPort) {}); !IsClosed(err) {
+	if _, err := c.NewRx().Read(func([]byte, netip.AddrPort, *bufpool.Chunk) {}); !IsClosed(err) {
 		t.Fatalf("err=%v", err)
 	}
 }

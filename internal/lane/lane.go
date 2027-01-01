@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"t2d/internal/bufpool"
+	"t2d/internal/cpuload"
 	"t2d/internal/crypto"
 	"t2d/internal/fec"
 	"t2d/internal/reorder"
@@ -62,6 +63,9 @@ type Conn struct {
 	rbuf []byte
 	r, w int
 	wbuf []byte
+
+	peerRTT atomic.Int64 // 对端（发送方）上报的 RTT
+	drained bool         // 最近一次读取已取空内核缓冲
 
 	quantum int
 	unsent  int
@@ -278,13 +282,15 @@ func (c *Conn) readControl(want wire.Kind) ([]byte, error) {
 
 // fill 读入更多字节。
 func (c *Conn) fill() error {
-	if c.r == c.w {
-		c.r, c.w = 0, 0
-	} else if len(c.rbuf)-c.w < readChunk/4 || c.r > len(c.rbuf)/2 {
+	// 剩余数据总是搬回开头（最多一条不完整的记录）：在整个大缓冲里向后推进会不断触碰冷内存，
+	// 万兆下由此产生的缓存未命中远比这点复制昂贵。
+	if c.r > 0 {
 		c.w = copy(c.rbuf, c.rbuf[c.r:c.w])
 		c.r = 0
 	}
-	n, err := c.nc.Read(c.rbuf[c.w:min(len(c.rbuf), c.w+readChunk)])
+	room := min(len(c.rbuf)-c.w, readChunk)
+	n, err := c.nc.Read(c.rbuf[c.w : c.w+room])
+	c.drained = n < room // 读满说明内核里还有积压，不能歇
 	c.w += n
 	c.BytesIn.Add(uint64(n))
 	if n > 0 {
@@ -324,6 +330,8 @@ type Receiver struct {
 	Data func(kind wire.Kind, session uint32, items []reorder.Item)
 	// RTT 处理对端上报的链路 RTT。
 	RTT func(time.Duration)
+	// Buffer 是接收缓冲上限；0 表示该方向不承载数据，无需调整。
+	Buffer int
 }
 
 // sink 把解密后的帧按会话归并后交给 Receiver；每个读协程各持一份。
@@ -371,7 +379,9 @@ func (s *sink) record(seq uint64, hdr, body []byte) error {
 		case wire.KindPing:
 			if p, ok := wire.ParsePing(f.Payload); ok {
 				if s.h.RTT != nil {
-					s.h.RTT(time.Duration(p.RTTMicros) * time.Microsecond)
+					rtt := time.Duration(p.RTTMicros) * time.Microsecond
+					s.c.peerRTT.Store(int64(rtt))
+					s.h.RTT(rtt)
 				}
 				s.c.tx.feedback(p)
 			}
@@ -387,6 +397,10 @@ func (c *Conn) ReadLoop(h Receiver) error {
 	s := &sink{c: c, h: h}
 	defer s.flush()
 	var expires time.Time
+	var rcv rcvTuner
+	if h.Buffer > 0 {
+		rcv.init(c, h.Buffer)
+	}
 	for {
 		if err := c.parse(s); err != nil {
 			return err
@@ -396,11 +410,15 @@ func (c *Conn) ReadLoop(h Receiver) error {
 			expires = now.Add(peerTimeout)
 			_ = c.nc.SetReadDeadline(expires)
 		}
-		if c.relaxed() {
+		if c.drained && c.relaxed() {
 			time.Sleep(relaxTime)
 		}
+		before := c.w - c.r
 		if err := c.fill(); err != nil {
 			return err
+		}
+		if rcv.enabled {
+			rcv.observe(c, time.Now(), c.w-c.r-before)
 		}
 	}
 }
@@ -472,6 +490,7 @@ func (c *Conn) writeAligned(b []byte) error {
 func (c *Conn) pingPayload() []byte {
 	p := wire.Ping{RTTMicros: uint32(c.info.RTT / time.Microsecond)}
 	p.Seen, p.Passed, p.Late = c.rx.dec.Counters()
+	p.Busy = c.rx.active.Load() && cpuload.Busy() // 只在对端发送过冗余时才需要关心
 	return p.Marshal()
 }
 
@@ -634,7 +653,7 @@ func (c *Conn) WriteLoop(q *txq.Queue, report PathFunc) error {
 // encode 把数据报打包成若干条加密记录。
 func (c *Conn) encode(pkts []txq.Packet, ping bool) []byte {
 	perRecord := wire.RecordHeader + c.seal.Overhead()
-	need := perRecord + wire.FrameHeader + 16
+	need := perRecord + wire.FrameHeader + 32
 	for i := range pkts {
 		need += wire.FrameHeader + len(pkts[i].Data)
 	}

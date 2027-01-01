@@ -161,7 +161,7 @@ func TestDataSurvivesModeSwitching(t *testing.T) {
 					p := make([]byte, size(i))
 					binary.BigEndian.PutUint32(p, i)
 					p[len(p)-1] = byte(i)
-					b.Add(f, p)
+					b.Add(f, p, nil)
 					i++
 				}
 				b.Commit()

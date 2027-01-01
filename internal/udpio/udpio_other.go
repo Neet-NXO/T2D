@@ -24,7 +24,7 @@ func (r *Rx) Read(fn PacketFunc) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	fn(r.buf[:n], netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
+	fn(r.buf[:n], netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), nil)
 	return 1, nil
 }
 

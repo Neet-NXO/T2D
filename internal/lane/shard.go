@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"t2d/internal/cpuload"
 	"t2d/internal/fec"
 	"t2d/internal/logx"
 	"t2d/internal/sniff"
@@ -35,15 +36,17 @@ type shardTx struct {
 	margin   int // 按接收端反馈追加的冗余，用于吸收突发丢包
 	calm     int
 	blind    bool // 对端旁路读不到有效分片（例如路径上有代理重新分段）
+	peerBusy bool // 对端 CPU 饱和
 	reported bool
 }
 
 // configure 依据最新的丢包估计开关分片模式。
 func (t *shardTx) configure(loss float64, mss int) {
 	t.mu.Lock()
-	blind := t.blind
+	unwanted := t.blind || t.peerBusy
 	t.mu.Unlock()
-	if loss <= 0 || !t.peerEarly || blind || mss < fec.MinSegment {
+	// 冗余是用 CPU 换时延；任意一端 CPU 饱和时它只会拉低吞吐，暂停直到出现余量。
+	if loss <= 0 || !t.peerEarly || unwanted || mss < fec.MinSegment || cpuload.Busy() {
 		t.mss = 0
 		return
 	}
@@ -81,6 +84,7 @@ func (t *shardTx) parity(k int) int {
 func (t *shardTx) feedback(p wire.Ping) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.peerBusy = p.Busy
 	passed := p.Passed - t.last.Passed
 	if passed < 32 {
 		return

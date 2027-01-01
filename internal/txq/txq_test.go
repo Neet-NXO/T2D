@@ -11,7 +11,7 @@ import (
 func add(q *Queue, f *Flow, pkts ...[]byte) {
 	b := q.NewBatch()
 	for _, p := range pkts {
-		b.Add(f, p)
+		b.Add(f, p, nil)
 	}
 	b.Commit()
 }
@@ -243,7 +243,7 @@ func BenchmarkAddPull(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i += 32 {
 		for j := 0; j < 32; j++ {
-			batch.Add(f, p)
+			batch.Add(f, p, nil)
 		}
 		batch.Commit()
 		out, _ = q.Pull(s, out[:0], 1<<20, time.Second, 0)

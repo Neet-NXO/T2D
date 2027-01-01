@@ -1,11 +1,15 @@
 package config
 
-import "time"
+import (
+	"time"
+
+	"t2d/internal/sysmem"
+)
 
 // 性能关键参数全部固定内置，避免用户侧误配置导致吞吐/稳定性波动。
 const (
-	// SocketBuffer 是 TCP/UDP 套接字的内核缓冲（需要 CAP_NET_ADMIN；否则使用内核自动调优）。
-	SocketBuffer = 16 * 1024 * 1024
+	// UDPBuffer 是 UDP 套接字的内核缓冲。
+	UDPBuffer = 16 << 20
 	// Lanes 是每个方向的 TCP 连接数。
 	Lanes = 4
 	// FallbackLanes 是发送端无法使用 BBR、只能依赖 CUBIC 时的连接数：
@@ -22,3 +26,8 @@ const (
 	// CleanupInterval 是会话过期检查间隔。
 	CleanupInterval = 30 * time.Second
 )
+
+// TCPBuffer 返回每条 lane 的 TCP 内核缓冲上限（需要 CAP_NET_ADMIN；否则使用内核自动调优）。
+//
+// 单条 lane 的吞吐不会超过 缓冲/RTT：16MB 在 80ms 下只有 1.6Gbps。内存只在真正有在途或乱序数据时才占用。
+func TCPBuffer() int { return sysmem.Scaled(128, 4<<20, 64<<20) }

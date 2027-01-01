@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"syscall"
+
+	"t2d/internal/bufpool"
 )
 
 const (
@@ -18,6 +20,11 @@ const (
 	rxSlots = 64
 	// rxSlotSize 是每个接收槽的大小；启用 GRO 后内核会把多个数据报聚合进同一个槽。
 	rxSlotSize = 65536
+	// rxBudget 限制一次批量接收的总字节数，使刚读入的数据在处理完之前仍留在 L2 缓存中。
+	// 一次读满 64 个聚合包有 4MB，处理到后面时前面的数据早已被挤出缓存，每个包都要付出多次缓存未命中。
+	rxBudget = 512 << 10
+	// rxShareMin：聚合包超过这个大小才允许接收方直接引用，避免几个小包长期占住整块内存。
+	rxShareMin = rxSlotSize / 4
 	// txMaxMsgs 是一次批量发送的最大消息数。
 	txMaxMsgs = 64
 	// txMaxPackets 是一次批量发送内最多携带的数据报数。
@@ -48,8 +55,11 @@ func (c *Conn) GSO() bool { return c.gso.Load() }
 // GRO 报告当前是否使用 GRO 接收。
 func (c *Conn) GRO() bool { return c.gro }
 
-// PacketFunc 处理一个收到的数据报；pkt 仅在回调期间有效。
-type PacketFunc func(pkt []byte, from netip.AddrPort)
+// PacketFunc 处理一个收到的数据报。
+//
+// owner 为 nil 时 pkt 仅在回调期间有效，需要保留则必须复制；
+// owner 非 nil 时可以对它 Retain 来继续持有 pkt，用完后 Release，从而省去一次复制。
+type PacketFunc func(pkt []byte, from netip.AddrPort, owner *bufpool.Chunk)
 
 // Listen 监听本地 UDP 地址。
 func Listen(addr *net.UDPAddr, bufferSize int) (*Conn, error) {

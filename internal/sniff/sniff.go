@@ -5,7 +5,7 @@
 // 本包用 AF_PACKET 直接拿到这些已经到达的段，让上层在有冗余编码的情况下立即恢复数据。
 // 连接本身仍是由内核完整维护的真实 TCP：握手、确认、重传、拥塞控制都不受影响。
 //
-// 同一方向的所有连接共用一个套接字和一个协程，避免每条连接各自为每个包唤醒一次。
+// 同一方向的所有连接共用一组套接字，避免每条连接各自为每个包唤醒一次。
 //
 // 需要 CAP_NET_RAW；没有权限时 Supported 返回 false，上层退回普通按序读取。
 package sniff
@@ -20,7 +20,7 @@ type Flow struct {
 	Accepted bool
 }
 
-// Handler 处理旁路读到的数据，始终由同一个协程串行调用。
+// Handler 处理旁路读到的数据；同一条连接始终由同一个协程串行调用。
 type Handler interface {
 	// Segment 处理一段连续的 TCP 载荷（可能是 GRO 聚合后的多个段），仅在调用期间有效。
 	Segment(payload []byte)

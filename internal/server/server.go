@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"t2d/internal/bufpool"
 	"t2d/internal/config"
 	"t2d/internal/crypto"
 	"t2d/internal/lane"
@@ -104,7 +105,7 @@ func (s *Server) Start() error {
 		role wire.Role
 		addr string
 	}{{wire.RoleUpstream, s.cfg.UpstreamPort}, {wire.RoleDownstream, s.cfg.DownstreamPort}} {
-		lc := net.ListenConfig{Control: tcpopt.Control(config.SocketBuffer), KeepAlive: config.KeepAlive}
+		lc := net.ListenConfig{Control: tcpopt.Control(config.TCPBuffer()), KeepAlive: config.KeepAlive}
 		// Go 1.24+ 的监听套接字默认使用 MPTCP，上面设置的多数 TCP 选项在其上不生效，也不会传给接受的连接。
 		lc.SetMultipathTCP(false)
 		ln, err := lc.Listen(s.ctx, "tcp", l.addr)
@@ -273,7 +274,7 @@ func (s *Server) sessionFor(p *peer, id uint32) *session {
 	if sess = p.sessions[id]; sess != nil || p.closed {
 		return sess
 	}
-	conn, err := udpio.Dial(addr, config.SocketBuffer)
+	conn, err := udpio.Dial(addr, config.UDPBuffer)
 	if err != nil {
 		s.backErrs.Warnf("Failed to dial backend %s: %v", addr, err)
 		s.stats.Errors.Add(1)
@@ -312,7 +313,7 @@ func (s *Server) readBackend(p *peer, sess *session) {
 	batch := p.down.Queue.NewBatch()
 	for {
 		packets, bytes := 0, 0
-		_, err := rx.Read(func(b []byte, _ netip.AddrPort) {
+		_, err := rx.Read(func(b []byte, _ netip.AddrPort, owner *bufpool.Chunk) {
 			packets++
 			bytes += len(b)
 			if len(b) > s.cfg.MaxPacketSize {
@@ -320,7 +321,7 @@ func (s *Server) readBackend(p *peer, sess *session) {
 				s.oversize.Warnf("Dropped %d-byte backend packet: exceeds max_packet_size=%d", len(b), s.cfg.MaxPacketSize)
 				return
 			}
-			batch.Add(sess.flow, b)
+			batch.Add(sess.flow, b, owner)
 		})
 		batch.Commit()
 		if packets > 0 {

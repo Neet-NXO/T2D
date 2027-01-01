@@ -11,13 +11,24 @@ import (
 	"time"
 
 	"t2d/internal/bufpool"
+	"t2d/internal/sysmem"
 )
 
 const (
 	initialWindow = 256
-	maxWindow     = 1 << 15 // 最多暂存的包数
-	seenBits      = 1 << 15 // 去重窗口
+	// maxWindow 是最多可跨越的序号数。万兆链路每秒约 86 万个包，窗口必须容得下整个等待时间内到达的数据，
+	// 否则一次外层重传就会使窗口溢出，把已经收到的数据全部作废。环形缓冲按需增长，平时只占几 KB。
+	maxWindow = 1 << 19
+	// maxOut 是已恢复顺序、等待写出的字节数上限。UDP 写出跟不上时，提交数据的 lane 会在此等待，
+	// 压力经 TCP 接收窗口传回发送端；若不设限，数据会在这里无限堆积，时延和内存一起失控。
+	maxOut = 8 << 20
+	// minSeen 是去重窗口的初始大小，随环形缓冲一起增长。
+	minSeen = 1 << 15
 )
+
+// maxHeld 限制单个会话暂存的字节数，防止异常时耗尽内存；超出后提前跳过缺口。
+// 万兆 × 80ms 的链路上，等待一次重传就需要 100MB 以上。
+var maxHeld = sysmem.Scaled(32, 32<<20, 512<<20)
 
 // Item 是一个待投递的数据报；Ref 为其所在缓冲块的一个引用。
 type Item struct {
@@ -32,14 +43,33 @@ type slot struct {
 	at   int64
 }
 
-// seen 记录最近 seenBits 个序号是否已投递。
+// seen 记录最近 size 个序号是否已投递；size 为 2 的幂。
 type seen struct {
-	bits [seenBits / 64]uint64
+	bits []uint64
+	mask uint32
 }
 
-func (s *seen) set(seq uint32)      { s.bits[(seq%seenBits)/64] |= 1 << (seq % 64) }
-func (s *seen) clear(seq uint32)    { s.bits[(seq%seenBits)/64] &^= 1 << (seq % 64) }
-func (s *seen) has(seq uint32) bool { return s.bits[(seq%seenBits)/64]&(1<<(seq%64)) != 0 }
+func newSeen(size int) *seen { return &seen{bits: make([]uint64, size/64), mask: uint32(size - 1)} }
+
+func (s *seen) size() int32         { return int32(s.mask) + 1 }
+func (s *seen) set(seq uint32)      { s.bits[(seq&s.mask)/64] |= 1 << (seq % 64) }
+func (s *seen) clear(seq uint32)    { s.bits[(seq&s.mask)/64] &^= 1 << (seq % 64) }
+func (s *seen) has(seq uint32) bool { return s.bits[(seq&s.mask)/64]&(1<<(seq%64)) != 0 }
+func (s *seen) reset()              { clear(s.bits) }
+
+// grow 扩大窗口，保留 next 之前的记录。
+func (s *seen) grow(size int, next uint32) {
+	if size <= int(s.size()) {
+		return
+	}
+	n := newSeen(size)
+	for i := uint32(1); i <= uint32(s.size()); i++ {
+		if s.has(next - i) {
+			n.set(next - i)
+		}
+	}
+	*s = *n
+}
 
 // Stats 是累计计数。
 type Stats struct {
@@ -60,6 +90,7 @@ type Buffer struct {
 	next    uint32 // 下一个应投递的序号
 	ring    []slot
 	held    int
+	heldB   int
 	seen    *seen
 	xseen   *seen
 	xmax    uint32
@@ -69,9 +100,14 @@ type Buffer struct {
 	armed  bool
 	closed bool
 
-	// 投递采用“合并者”模式：同一时刻只有一个 lane 协程在写 UDP，其它协程把数据追加到 out 后立即返回，
-	// 既保证会话内有序，又不会让所有 lane 都排队等在 sendmmsg 上。
+	// 同一时刻只有一个协程在写 UDP，其它协程把数据追加到 out 后立即返回，既保证会话内有序，
+	// 又不会让所有 lane 都排队等在 sendmmsg 上。
+	//
+	// 抢到投递权的 lane 只负责写一批：若还有剩余就交给独立协程。否则在高负载下它会一直替别人投递，
+	// 自己的套接字无人读取；而它那份数据的序号往往最靠前，会反过来拖住整个会话。
 	out        []Item
+	outB       int
+	drained    sync.Cond
 	spare      []Item
 	pkts       [][]byte
 	delivering bool
@@ -79,7 +115,9 @@ type Buffer struct {
 
 // New 创建重排缓冲；deliver 会被串行调用，参数仅在调用期间有效。
 func New(deliver func([][]byte), hold *atomic.Int64, stats *Stats) *Buffer {
-	return &Buffer{deliver: deliver, hold: hold, stats: stats, base: time.Now(), seen: new(seen), xseen: new(seen)}
+	b := &Buffer{deliver: deliver, hold: hold, stats: stats, base: time.Now(), seen: newSeen(minSeen), xseen: newSeen(minSeen)}
+	b.drained.L = &b.mu
+	return b
 }
 
 func (b *Buffer) now() int64 { return int64(time.Since(b.base)) }
@@ -111,7 +149,7 @@ func (b *Buffer) Push(items []Item) {
 				now = b.now()
 			}
 			b.park(it, int(d), now)
-		case d <= -seenBits:
+		case d <= -b.seen.size():
 			b.resync(it) // 远远落后于窗口：对端重建了会话
 		case b.seen.has(it.Seq):
 			b.stats.Duplicates.Add(1)
@@ -119,7 +157,7 @@ func (b *Buffer) Push(items []Item) {
 		default:
 			b.stats.Late.Add(1)
 			b.seen.set(it.Seq)
-			b.out = append(b.out, *it)
+			b.enqueue(*it)
 		}
 	}
 	b.arm()
@@ -141,8 +179,8 @@ func (b *Buffer) PushExpress(items []Item) {
 			b.xmax = it.Seq - 1
 		}
 		switch d := int32(it.Seq - b.xmax); {
-		case d >= seenBits || d <= -seenBits: // 跳变超过窗口：对端重建了会话
-			*b.xseen = seen{}
+		case d >= b.xseen.size() || d <= -b.xseen.size(): // 跳变超过窗口：对端重建了会话
+			b.xseen.reset()
 			b.xmax = it.Seq
 		case d > 0:
 			for s := b.xmax + 1; s != it.Seq; s++ {
@@ -155,7 +193,7 @@ func (b *Buffer) PushExpress(items []Item) {
 			continue
 		}
 		b.xseen.set(it.Seq)
-		b.out = append(b.out, *it)
+		b.enqueue(*it)
 	}
 	b.flush()
 }
@@ -163,8 +201,13 @@ func (b *Buffer) PushExpress(items []Item) {
 // emit 投递 next 并前移窗口。
 func (b *Buffer) emit(seq uint32, data []byte, ref *bufpool.Chunk) {
 	b.seen.set(seq)
-	b.out = append(b.out, Item{Seq: seq, Data: data, Ref: ref})
+	b.enqueue(Item{Seq: seq, Data: data, Ref: ref})
 	b.next = seq + 1
+}
+
+func (b *Buffer) enqueue(it Item) {
+	b.out = append(b.out, it)
+	b.outB += len(it.Data)
 }
 
 func (b *Buffer) at(seq uint32) *slot { return &b.ring[seq&uint32(len(b.ring)-1)] }
@@ -179,6 +222,7 @@ func (b *Buffer) drain() {
 		data, ref := s.data, s.ref
 		*s = slot{}
 		b.held--
+		b.heldB -= len(data)
 		b.emit(b.next, data, ref)
 	}
 }
@@ -198,7 +242,7 @@ func (b *Buffer) resync(it *Item) {
 	for b.held > 0 {
 		b.skip()
 	}
-	*b.seen = seen{}
+	b.seen.reset()
 	b.emit(it.Seq, it.Data, it.Ref)
 }
 
@@ -218,6 +262,9 @@ func (b *Buffer) park(it *Item, d int, now int64) {
 	}
 	*s = slot{data: it.Data, ref: it.Ref, at: now}
 	b.held++
+	for b.heldB += len(it.Data); b.heldB > maxHeld; {
+		b.skip()
+	}
 }
 
 func (b *Buffer) grow(n int) {
@@ -227,6 +274,7 @@ func (b *Buffer) grow(n int) {
 	}
 	old := b.ring
 	b.ring = make([]slot, size)
+	b.seen.grow(size, b.next) // 迟到的包可能落后整个窗口，去重范围需同步扩大
 	left := b.held
 	for i := uint32(0); left > 0 && int(i) < len(old); i++ {
 		seq := b.next + i
@@ -278,30 +326,59 @@ func (b *Buffer) expire() {
 
 // flush 在持锁状态下进入，返回时已解锁。
 func (b *Buffer) flush() {
-	if b.delivering || len(b.out) == 0 {
+	if b.delivering {
+		for b.outB > maxOut && b.delivering && !b.closed {
+			b.drained.Wait()
+		}
+		if b.delivering {
+			b.mu.Unlock()
+			return
+		}
+	}
+	if len(b.out) == 0 {
 		b.mu.Unlock()
 		return
 	}
 	b.delivering = true
+	b.deliverOne()
+	if len(b.out) > 0 {
+		go b.deliverRest()
+	} else {
+		b.delivering = false
+		b.drained.Broadcast()
+	}
+	b.mu.Unlock()
+}
+
+// deliverRest 在独立协程中持续投递，直到没有剩余。
+func (b *Buffer) deliverRest() {
+	b.mu.Lock()
 	for len(b.out) > 0 {
-		batch := b.out
-		b.out = b.spare[:0]
-		b.mu.Unlock()
-
-		pkts := b.pkts[:0]
-		for i := range batch {
-			pkts = append(pkts, batch[i].Data)
-		}
-		b.deliver(pkts)
-		clear(pkts)
-		b.pkts = pkts
-		release(batch)
-
-		b.mu.Lock()
-		b.spare = batch
+		b.deliverOne()
 	}
 	b.delivering = false
+	b.drained.Broadcast()
 	b.mu.Unlock()
+}
+
+// deliverOne 写出当前累积的全部数据；进入和返回时都持有锁，写出期间释放。
+func (b *Buffer) deliverOne() {
+	batch := b.out
+	b.out, b.outB = b.spare[:0], 0
+	b.drained.Broadcast()
+	b.mu.Unlock()
+
+	pkts := b.pkts[:0]
+	for i := range batch {
+		pkts = append(pkts, batch[i].Data)
+	}
+	b.deliver(pkts)
+	clear(pkts)
+	b.pkts = pkts
+	release(batch)
+
+	b.mu.Lock()
+	b.spare = batch
 }
 
 func release(items []Item) {
@@ -328,9 +405,10 @@ func (b *Buffer) Close() {
 			b.ring[i] = slot{}
 		}
 	}
-	b.held = 0
+	b.held, b.heldB = 0, 0
 	if !b.delivering {
 		release(b.out)
 	}
-	b.out = nil
+	b.out, b.outB = nil, 0
+	b.drained.Broadcast()
 }

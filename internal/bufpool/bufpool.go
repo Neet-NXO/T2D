@@ -48,6 +48,9 @@ func (c *Chunk) Bytes() []byte { return c.buf }
 // Retain 增加 n 个引用。
 func (c *Chunk) Retain(n int) { c.refs.Add(int32(n)) }
 
+// Shared 报告除调用方外是否还有其它持有者。
+func (c *Chunk) Shared() bool { return c.refs.Load() > 1 }
+
 // Release 释放一个引用；计数归零后缓冲块被回收，调用方不得再访问其内容。
 func (c *Chunk) Release() {
 	switch r := c.refs.Add(-1); {
