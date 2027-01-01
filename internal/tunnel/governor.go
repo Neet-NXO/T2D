@@ -131,6 +131,7 @@ const (
 	// govMinRate（字节/秒）以下不介入。稀疏流会遇到对端的延迟确认，RTT 虚高约 40ms，
 	// 而此时的交付速率只是业务自身的速率而非瓶颈带宽，据此限速会把刚起步的连接掐死。
 	govMinRate    = 512 << 10
+	govMaxLossy   = 250 << 20              // 有随机丢包时，速率（字节/秒）高于此值便不介入
 	govConfirm    = 2                      // 连续多少个窗口观察到排队才介入
 	govPlateau    = 3                      // 连续多少个窗口（每个至少 1 个 RTT）不再增长才算探明带宽
 	govNoise      = 4                      // 门限中计入的抖动倍数
@@ -279,9 +280,9 @@ func (g *governor) settle(rate float64, queued time.Duration) {
 		weight = 1
 	}
 	// 以整个方向的速率为准：带宽到顶后 lane 之间仍会此消彼长，单条 lane 的增长不代表还有余量
-	before := g.total.flat
+	before, ref := g.total.flat, g.total.ref
 	grew := g.total.observe(rate, weight)
-	if standing { // 已有真实排队，足以断定到顶；再等下去瓶颈队列就会溢出
+	if standing && rate < 1.5*ref { // 已有真实排队且增长放缓，足以断定到顶；再等下去瓶颈队列就会溢出
 		grew, g.total.flat = false, max(g.total.flat, before, govPlateau)
 	}
 	reached := before < govPlateau && g.total.flat >= govPlateau
@@ -375,12 +376,16 @@ func (g *governor) jitter() time.Duration {
 	return time.Duration(govNoise * min(g.calm[0], g.calm[1]) * float64(time.Second))
 }
 
+func (g *governor) lossRate() float64 {
+	return g.lossR / (g.lossS + 50) // 先验样本避免少量数据造成误判
+}
+
 // randomLoss 返回与拥塞无关的丢段率估计，低于门限时返回 0。
 func (g *governor) randomLoss() float64 {
 	if g.lossS == 0 {
 		return 0
 	}
-	p := g.lossR / (g.lossS + 50) // 先验样本避免少量数据造成误判
+	p := g.lossRate()
 	if p > lossEnter {
 		g.lossOn = true
 	} else if p < lossLeave {
@@ -401,6 +406,11 @@ func (g *governor) step(now time.Time, rate float64, queued time.Duration) {
 			g.seen = 0
 			return
 		}
+	}
+	// 数 Gbps 且有丢包时，瓶颈多半是处理器而不是链路，RTT 的波动也主要来自调度，不能据此判断排队
+	if max(rate, g.base) > govMaxLossy && g.lossRate() > lossLeave {
+		g.cap, g.base, g.seen, g.drain, g.probe, g.pulse, g.coarse = 0, 0, 0, 0, 0, 0, false
+		return
 	}
 	if queued <= g.threshold(rate) || rate < govMinRate {
 		g.cruise(now, rate, queued)

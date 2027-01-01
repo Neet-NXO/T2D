@@ -178,7 +178,8 @@ func (q *Queue) SetPath(rtt time.Duration, lossy bool) {
 	interval := min(max(2*rtt, 100*time.Millisecond), 500*time.Millisecond)
 	q.mu.Lock()
 	q.interval = int64(interval)
-	q.target = int64(interval / 8)
+	// 内层 CUBIC 遇到丢包会退避三成，队列太短就填不满链路。小包走快速通道，不受这段排队影响。
+	q.target = int64(interval / 5)
 	// 陈旧丢弃：对不响应拥塞信号的流量（内层 UDP 灌包）给出时延硬上限。
 	q.stale = int64(min(max(2*rtt, 200*time.Millisecond), 600*time.Millisecond))
 	q.lossy = lossy
