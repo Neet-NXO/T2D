@@ -44,3 +44,6 @@ const CanAlign = false
 func WriteAligned(syscall.RawConn, []byte) (int, error) {
 	return 0, errors.New("tcpopt: segment alignment unsupported")
 }
+
+// InStartup 在本平台始终返回 false。
+func InStartup(syscall.RawConn) bool { return false }

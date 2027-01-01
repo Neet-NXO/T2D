@@ -14,6 +14,7 @@ type Info struct {
 	Segments     uint64 // 累计发送数据段数
 	MSS          int    // 每段载荷字节数
 	Unsent       int    // 已写入内核但尚未发出的字节数
+	Startup      bool   // BBR 仍在指数增长、尚未探明带宽；仅由 InStartup 填充
 	Room         int    // 拥塞窗口剩余空间（字节，已扣除内核中未发送的数据）；可能为负
 }
 

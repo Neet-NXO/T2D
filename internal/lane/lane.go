@@ -567,6 +567,7 @@ func (c *Conn) apply(now time.Time, info tcpopt.Info, report PathFunc) {
 	}
 	c.lastTune = now
 	prev := c.info
+	info.Startup = c.probesRTT && tcpopt.InStartup(c.rc)
 	c.info = info
 	rate := float64(max(info.PacingRate, info.DeliveryRate))
 	unsent := min(max(int(rate*unsentWindow.Seconds()), minUnsent), maxUnsent)

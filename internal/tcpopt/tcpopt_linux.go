@@ -131,6 +131,18 @@ func Query(c syscall.RawConn) (Info, bool) {
 	return in, true
 }
 
+// InStartup 报告使用 BBR 的连接是否仍处于 STARTUP 阶段。
+func InStartup(c syscall.RawConn) bool {
+	startup := false
+	_ = c.Control(func(fd uintptr) {
+		// pacing_gain 以 256 为 1；只有 STARTUP 会超过 2（约 2.89），其余阶段最高 1.25。收到首个 ACK 之前为 0。
+		if in, err := unix.GetsockoptTCPCCBBRInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_CC_INFO); err == nil {
+			startup = in.Pacing_gain == 0 || in.Pacing_gain > 2<<8
+		}
+	})
+	return startup
+}
+
 // CanAlign 报告本平台能否保证写入从新的 TCP 段开始。
 const CanAlign = true
 

@@ -55,6 +55,9 @@ func TestAcceptedConnectionsAreTuned(t *testing.T) {
 	if in, ok := Query(rc); !ok || in.MSS == 0 {
 		t.Errorf("tcp info unavailable: %+v", in)
 	}
+	if got := InStartup(rc); got != LossTolerant() {
+		t.Errorf("fresh connection: startup=%v, bbr=%v", got, LossTolerant())
+	}
 	SetUnsentLimit(rc, 1<<16)
 	if err := WaitWritable(rc); err != nil {
 		t.Errorf("fresh connection should be writable: %v", err)

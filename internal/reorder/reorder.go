@@ -25,6 +25,9 @@ const (
 	maxOut = 8 << 20
 	// minSeen 是去重窗口的初始大小，随环形缓冲一起增长。
 	minSeen = 1 << 15
+	// staleAfter：空闲超过这个时间后，序号回退只可能是对端重建了会话。失联的 lane 会在 20 秒内被断开，
+	// 更早发出的数据不可能还在路上。
+	staleAfter = int64(20 * time.Second)
 )
 
 // maxHeld 限制单个会话暂存的字节数，防止异常时耗尽内存；超出后提前跳过缺口。
@@ -151,6 +154,11 @@ func (b *Buffer) Push(items []Item) {
 			}
 			continue
 		}
+		if d < 0 && now-b.alive > staleAfter {
+			b.resync(it)
+			b.alive = now
+			continue
+		}
 		b.alive = now
 		if d <= -b.seen.size() {
 			b.seen.grow(nextPow2(int(-d)+1), b.next)
@@ -197,9 +205,10 @@ func (b *Buffer) PushExpress(items []Item) {
 			b.enqueue(*it)
 			continue
 		}
+		stale := d <= 0 && now-b.xalive > staleAfter
 		b.xalive = now
 		switch {
-		case d >= b.xseen.size() || d <= -b.xseen.size():
+		case stale || d >= b.xseen.size() || d <= -b.xseen.size():
 			b.xseen.reset()
 			b.xmax = it.Seq
 		case d > 0:

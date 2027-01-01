@@ -111,14 +111,65 @@ func TestGovernorIgnoresSparseTraffic(t *testing.T) {
 
 // 回归：无线链路的抖动不是排队，既不能限速，也不能妨碍丢包估计（否则冗余不会启用）。
 func TestGovernorToleratesJitter(t *testing.T) {
-	var g governor
-	l := &link{capacity: 6e6, base: 60 * time.Millisecond, jitter: 25 * time.Millisecond, loss: 0.02}
-	q, util := l.run(&g, 4, 60*time.Second)
-	if util < 0.9 {
-		t.Fatalf("util=%.2f queue=%v", util, q)
+	for _, jitter := range []time.Duration{10 * time.Millisecond, 25 * time.Millisecond, 60 * time.Millisecond} {
+		for i := 0; i < 50; i++ { // 误判是小概率事件，单次运行看不出来
+			var g governor
+			l := &link{capacity: 6e6, base: 60 * time.Millisecond, jitter: jitter, loss: 0.02}
+			q, util := l.run(&g, 4, 60*time.Second)
+			if util < 0.9 {
+				t.Fatalf("jitter=%v run=%d: util=%.2f queue=%v", jitter, i, util, q)
+			}
+			if p := g.randomLoss(); p < 0.01 {
+				t.Fatalf("jitter=%v run=%d: loss estimate %v", jitter, i, p)
+			}
+		}
 	}
-	if p := g.randomLoss(); p < 0.01 {
-		t.Fatalf("loss estimate %v on a jittery path", p)
+}
+
+// 回归：BBR 靠“带宽连续几轮不再增长”判断是否到顶。起步时 RTT 因延迟确认而虚高，若此时按当下的
+// 交付速率限速，BBR 会误以为已到瓶颈而提前结束指数增长，此后每 8 个 RTT 才能增长 25%：
+// 万兆、80ms 的链路上要 8 秒以上才爬到几百 Mbps。
+func TestGovernorLeavesStartupAlone(t *testing.T) {
+	var g governor
+	lanes := [2]*laneShare{{}, {}}
+	g.join(lanes[0])
+	g.join(lanes[1])
+	now, prev := time.Unix(1000, 0), tcpopt.Info{MSS: 1448, MinRTT: 80 * time.Millisecond, RTT: 80 * time.Millisecond}
+	step := func(startup [2]bool, segs uint64, rtt time.Duration) (pace [2]uint64) {
+		now = now.Add(50 * time.Millisecond)
+		cur := prev
+		cur.Delivered, cur.RTT = prev.Delivered+segs, rtt
+		for i, l := range lanes {
+			cur.Startup = startup[i]
+			pace[i] = g.update(now, l, prev, cur)
+		}
+		prev = cur
+		return pace
+	}
+	const inflated = 120 * time.Millisecond
+	both, none := [2]bool{true, true}, [2]bool{}
+	step(both, 50, 80*time.Millisecond)
+	for i := 0; i < 100; i++ {
+		if p := step(both, 50, inflated); p != [2]uint64{} {
+			t.Fatalf("lanes capped at %v during startup", p)
+		}
+	}
+	if !g.yieldTo.IsZero() {
+		t.Fatal("startup must not be mistaken for competing traffic")
+	}
+	// 起步结束后排队仍在：照常介入
+	var p [2]uint64
+	for i := 0; i < 10; i++ {
+		p = step(none, 2000, inflated)
+	}
+	if p[0] == 0 || p[1] == 0 {
+		t.Fatalf("governor did not engage after startup: %v", p)
+	}
+	// 一条 lane 重连后重新起步：它不受限，其余 lane 维持原有上限
+	for i := 0; i < 60; i++ {
+		if p = step([2]bool{true, false}, 2000, inflated); p[0] != 0 || p[1] == 0 {
+			t.Fatalf("step %d: reconnected lane %d, other lane %d", i, p[0], p[1])
+		}
 	}
 }
 

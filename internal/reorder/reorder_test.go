@@ -162,6 +162,24 @@ func TestHeldBytesAreBounded(t *testing.T) {
 	}
 }
 
+// 会话空闲过期后重建：新的随机序号可能恰好落在旧窗口内，不得被当成重复包丢弃。
+func TestRestartInsideOldWindow(t *testing.T) {
+	h := newHarness(time.Hour)
+	for i := uint32(1000); i < 1100; i++ {
+		h.push(i)
+		h.PushExpress([]Item{item(i)})
+	}
+	h.got = h.got[:0]
+	h.push(1050) // 旧会话仍活跃：确实是重复
+	h.PushExpress([]Item{item(1050)})
+	h.expect(t)
+	h.alive -= 2 * staleAfter
+	h.xalive -= 2 * staleAfter
+	h.push(1050, 1051)
+	h.PushExpress([]Item{item(1060), item(1061), item(1060)})
+	h.expect(t, 1050, 1051, 1060, 1061)
+}
+
 // 回归：一条 lane 停滞后恢复，送来远远落后的数据。万兆下几十毫秒就是数万个包，
 // 不得当成对端重启而让窗口跳回去，否则后续正常数据会被成批作废。
 func TestVeryLateLaneDoesNotResetWindow(t *testing.T) {
