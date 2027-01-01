@@ -15,9 +15,9 @@ This gives clear control boundaries for traffic policy, encryption, and IP plann
 - Upstream/downstream split: two independent TCP paths with independent reconnect, lane handling, and control messages.
 - Directional split encryption: `upstream_crypto` and `downstream_crypto` are fully independent.
 - IPv4/IPv6 directional isolation: upstream and downstream addresses are configured separately, so each direction can use different IP families or routes.
-- Multi-lane data plane: 4 lanes per direction by default. A single session (one WireGuard interface) uses all of them; a lane only takes data when it can actually send, so a stalled lane never holds others back.
+- Multi-lane data plane: 5 lanes per direction by default. A single session (one WireGuard interface) uses all of them; a lane only takes data when it can actually send, so a stalled lane never holds others back.
 - Loss tolerance: BBR on the outer connections; on lossy paths forward error correction is added automatically and data is read before the kernel's in-order queue releases it, removing TCP-in-TCP head-of-line blocking.
-- Low latency: queues are bounded and managed by CoDel, so inner TCP (BBR/CUBIC) sees a real congestion signal instead of seconds of buffering.
+- Low latency: under 1ms of added delay while the link is not saturated. Under saturation the tunnel keeps the bottleneck queue empty, so small packets usually see only 1-2ms extra at the median. Queues are bounded and managed by CoDel, so inner TCP (BBR/CUBIC) sees a real congestion signal.
 - Session consistency: the receiver restores per-session order and removes duplicates. Sessions are scoped per client process, so one server can serve several clients.
 - Stable tuning defaults: performance-critical knobs are fixed in code to avoid unstable manual tuning.
 
