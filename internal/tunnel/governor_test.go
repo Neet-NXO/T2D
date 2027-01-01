@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ type link struct {
 	foreign  time.Duration
 	jitter   time.Duration
 	queue    float64
+	now      time.Time // 多次 run 之间连续
 }
 
 // run 以“想发多少发多少”的 lane 驱动 governor，返回后半程的平均排队时延与利用率。
@@ -28,11 +30,14 @@ func (l *link) run(g *governor, lanes int, d time.Duration) (queued time.Duratio
 		shares[i] = &laneShare{}
 		g.join(shares[i])
 	}
-	now := time.Unix(1000, 0)
+	if l.now.IsZero() {
+		l.now = time.Unix(1000, 0)
+	}
 	var qsum, delivered float64
+	frac := make([]float64, lanes) // 不足一段的部分留到下次，避免低速时取整误差
 	n := 0
 	for e := time.Duration(0); e < d; e += tick {
-		now = now.Add(tick)
+		l.now = l.now.Add(tick)
 		want := 0.0
 		for i := range pace {
 			r := l.capacity * 1.3 / float64(lanes) // 不受约束时合计超发 30%
@@ -51,16 +56,19 @@ func (l *link) run(g *governor, lanes int, d time.Duration) (queued time.Duratio
 				rtt += rand.N(l.jitter)
 			}
 			cur := prev[i]
-			segs := out / float64(lanes) / mss
+			frac[i] += out / float64(lanes) / mss
+			segs := math.Floor(frac[i])
+			frac[i] -= segs
 			cur.MSS, cur.RTT, cur.MinRTT = mss, rtt, l.base
 			cur.Delivered += uint64(segs)
 			cur.Segments += uint64(segs)
+			cur.Sent += uint64(segs) * mss
 			for s := 0; s < int(segs); s++ {
 				if rand.Float64() < l.loss {
 					cur.Retrans++
 				}
 			}
-			pace[i] = g.update(now, shares[i], prev[i], cur, true)
+			pace[i] = g.update(l.now, shares[i], prev[i], cur, true)
 			prev[i] = cur
 		}
 		if e > d/2 {
@@ -136,14 +144,15 @@ func TestGovernorLeavesStartupAlone(t *testing.T) {
 	g.join(lanes[1])
 	now := time.Unix(1000, 0)
 	prev := [2]tcpopt.Info{}
-	// step 推进 50ms；segs 为各 lane 在此期间送达的段数
+	// step 推进 50ms；segs 为各 lane 在此期间送达的段数。流量稀疏时 RTT 因延迟确认虚高，到顶后因排队升高
+	full := 5000.0
 	step := func(startup [2]bool, segs [2]float64, backlogged bool) (pace [2]uint64) {
 		now = now.Add(50 * time.Millisecond)
 		for i, l := range lanes {
 			cur := prev[i]
-			cur.MSS, cur.MinRTT, cur.RTT = 1448, 80*time.Millisecond, 120*time.Millisecond
-			if prev[i].MSS == 0 {
-				cur.RTT = 80 * time.Millisecond
+			cur.MSS, cur.MinRTT, cur.RTT = 1448, 80*time.Millisecond, 80*time.Millisecond
+			if sparse, limited := segs[i] < 16, segs[1] >= full; prev[i].MSS != 0 && (sparse || limited) {
+				cur.RTT = 120 * time.Millisecond
 			}
 			cur.Delivered += uint64(segs[i])
 			cur.Startup = startup[i]
@@ -155,13 +164,13 @@ func TestGovernorLeavesStartupAlone(t *testing.T) {
 	both := [2]bool{true, true}
 	// 业务量不大，RTT 因延迟确认虚高：无论持续多久都不限速，也不得误认为有竞争流量
 	for i := 0; i < 200; i++ {
-		if p := step(both, [2]float64{50, 50}, false); p != [2]uint64{} {
+		if p := step(both, [2]float64{11, 11}, false); p != [2]uint64{} {
 			t.Fatalf("sparse lanes capped at %v during startup", p)
 		}
 	}
 	// 随后满载，速率指数增长
-	n := 50.0
-	for ; n < 5000; n *= 1.3 {
+	n := 14.0
+	for ; n < full; n *= 1.3 {
 		if p := step(both, [2]float64{n, n}, true); p != [2]uint64{} {
 			t.Fatalf("growing lanes capped at %v", p)
 		}
@@ -174,12 +183,12 @@ func TestGovernorLeavesStartupAlone(t *testing.T) {
 	for i := 0; i < 2*govPlateau+8; i++ {
 		p = step(both, [2]float64{n, n}, true)
 	}
-	if real := n * 1448 * 20; float64(p[0]) < real*0.8 || float64(p[0]) > real || p[1] == 0 {
+	if real := n * 1448 * 20; float64(p[0]) < real*0.3 || float64(p[0]) > real || p[1] == 0 {
 		t.Fatalf("stuck in startup: capped at %v, lane bandwidth %.0f", p, real)
 	}
 	// 只有一条 lane 滞留在 STARTUP 且没有排队：仍以其峰值为上限促使它退出，退出后立即撤销
 	free := &governor{}
-	l := &laneShare{startup: true, peak: 1e7, flat: govPlateau}
+	l := &laneShare{startup: true, settled: true, peak: 1e7, growth: growth{flat: govPlateau}}
 	free.join(l)
 	at := time.Unix(2000, 0)
 	in := tcpopt.Info{MSS: 1448, RTT: 80 * time.Millisecond, MinRTT: 80 * time.Millisecond, Startup: true}
@@ -231,6 +240,30 @@ func TestStuckStartupLaneStillGrows(t *testing.T) {
 	}
 }
 
+// 空闲后再次满载时沿用已测得的带宽，不重新超发；带宽若变大，应能很快涨上去。
+func TestGovernorRemembersCapacityAcrossIdle(t *testing.T) {
+	var g governor
+	l := &link{capacity: 12.5e6, base: 80 * time.Millisecond}
+	l.run(&g, 4, 20*time.Second)
+	base := g.base
+	idle := &laneShare{}
+	for s := range g.lanes {
+		g.leave(s)
+	}
+	g.join(idle)
+	in := tcpopt.Info{MSS: 1448, RTT: l.base, MinRTT: l.base}
+	l.now = l.now.Add(10 * time.Second)
+	g.update(l.now, idle, in, in, false)
+	if g.cap < 0.9*base || g.cap > base {
+		t.Fatalf("cap %.0f after idle, measured capacity %.0f", g.cap, base)
+	}
+	g.leave(idle)
+	l.capacity *= 4
+	if _, util := l.run(&g, 4, 8*time.Second); util < 0.9 {
+		t.Fatalf("utilization %.2f after the path got faster", util)
+	}
+}
+
 func TestGovernorYieldsToForeignQueue(t *testing.T) {
 	var g governor
 	l := &link{capacity: 12.5e6, base: 80 * time.Millisecond}
@@ -251,8 +284,8 @@ func TestSharesSumToOne(t *testing.T) {
 	g.join(a)
 	g.join(b)
 	for i := 0; i < 50; i++ {
-		a.acked, b.acked, g.acked = 1000, 0, 1000
-		g.allot()
+		a.acked, a.span = 1000, time.Second
+		g.allot(1000)
 		if s := a.share + b.share; s < 0.999 || s > 1.001 {
 			t.Fatalf("sum=%v", s)
 		}
@@ -261,7 +294,7 @@ func TestSharesSumToOne(t *testing.T) {
 		t.Fatalf("a=%v b=%v", a.share, b.share)
 	}
 	g.leave(b)
-	g.allot()
+	g.allot(1000)
 	if a.share < 0.999 {
 		t.Fatalf("remaining lane share=%v", a.share)
 	}

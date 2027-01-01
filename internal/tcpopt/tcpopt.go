@@ -12,6 +12,7 @@ type Info struct {
 	Delivered    uint64 // 累计送达段数（含 SACK，不受丢包空洞影响）
 	Retrans      uint64 // 累计重传段数
 	Segments     uint64 // 累计发送数据段数
+	Sent         uint64 // 累计发送数据字节数，内核不支持时为 0
 	MSS          int    // 每段载荷字节数
 	Unsent       int    // 已写入内核但尚未发出的字节数
 	Startup      bool   // BBR 仍在指数增长、尚未探明带宽；仅由 InStartup 填充

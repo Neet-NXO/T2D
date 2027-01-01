@@ -13,6 +13,7 @@ package txq
 
 import (
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,8 @@ const (
 	dupFresh      = int64(8 * time.Millisecond)
 	reinjectFresh = int64(200 * time.Millisecond)
 	expressStale  = int64(500 * time.Millisecond)
+	reserveLanes  = 5                  // 至少有这么多条 lane 时才会留出一条专供小包
+	reserveFor    = int64(time.Second) // 小包与积压数据并存的状态持续多久
 	minBacklogCap = 512 << 10
 	// capTime / maxBacklogCap：字节上限按实际速率放宽到这么长时间的数据量。固定的几 MB 在万兆下只有 3ms，
 	// 一次正常的突发就会溢出；真正约束时延的是 CoDel 与陈旧丢弃，字节上限只负责兜底内存。
@@ -117,10 +120,14 @@ type dup struct {
 
 // Slot 代表一条正在从队列取数据的 lane 连接。
 type Slot struct {
-	wake   chan struct{}
-	idle   bool
-	closed bool
+	wake     chan struct{}
+	idle     bool
+	closed   bool
+	reserved atomic.Bool
 }
+
+// Reserved 报告这条 lane 当前是否只发送快速通道的小包。
+func (s *Slot) Reserved() bool { return s.reserved.Load() }
 
 // Stats 是队列累计计数。
 type Stats struct {
@@ -133,6 +140,10 @@ type Stats struct {
 type Queue struct {
 	mu       sync.Mutex
 	active   []*Flow // 有数据的会话，按 DRR 轮转
+	slots    []*Slot // 全部在线的 lane
+	special  *Slot   // 专供小包的 lane，见 reserveLocked
+	xAt      int64   // 最近一次有小包到来
+	fullAt   int64   // 最近一次有序数据出现积压
 	idle     []*Slot
 	gather   *Slot // 正在聚批的 lane；期间不唤醒其它 lane
 	gatherN  int   // 聚批目标字节数
@@ -221,6 +232,7 @@ func (b *Batch) Commit() {
 		}
 		it.e.ts = now
 		if it.x {
+			q.xAt = now
 			it.f.express.push(it.e)
 		} else {
 			it.f.bulk.push(it.e)
@@ -235,6 +247,7 @@ func (b *Batch) Commit() {
 	limit := max(q.capacity, min(int(q.rate*capTime), maxBacklogCap))
 	for q.bytes > limit && q.shedLocked() {
 	}
+	q.reserveLocked(now)
 	q.wakeLocked(nil)
 	q.mu.Unlock()
 	clear(b.items)
@@ -283,6 +296,12 @@ func (q *Queue) wakeLocked(except *Slot) {
 	if q.bytes == 0 && len(q.dups) == 0 {
 		return
 	}
+	if s := q.special; s != nil && s.idle && s != except && q.expressLocked() {
+		q.wakeSlotLocked(s)
+		if !q.anyBulkLocked() {
+			return
+		}
+	}
 	if g := q.gather; g != nil {
 		if q.bytes < q.gatherN {
 			return
@@ -293,19 +312,69 @@ func (q *Queue) wakeLocked(except *Slot) {
 			return // 这些数据将由它取走
 		}
 	}
-	for i, s := range q.idle {
-		if s == except {
-			continue
+	for _, s := range q.idle {
+		if s != except && s != q.special {
+			q.wakeSlotLocked(s)
+			return
 		}
-		q.idle = append(q.idle[:i], q.idle[i+1:]...)
-		s.idle = false
-		s.wake <- struct{}{} // 容量为 1，且只有 idle 状态才会发送，不会阻塞
-		return
 	}
 }
 
+func (q *Queue) wakeSlotLocked(s *Slot) {
+	q.dropIdleLocked(s)
+	s.wake <- struct{}{} // 容量为 1，且只有 idle 状态才会发送，不会阻塞
+}
+
+func (q *Queue) dropIdleLocked(s *Slot) {
+	s.idle = false
+	if i := slices.Index(q.idle, s); i >= 0 {
+		q.idle = slices.Delete(q.idle, i, i+1)
+	}
+}
+
+// reserveLocked 决定是否留出一条 lane 专供小包。
+//
+// 链路跑满时，小包即使越过了用户态队列，仍要等某条 lane 腾出空位，再排在内核里尚未发出的数据之后，
+// 多出几毫秒。专用 lane 的内核队列始终是空的，写入即发出。只在小包与积压的大块数据并存时启用：
+// 其余时候留出一条 lane 是浪费，而且稀疏流轮流使用各条 lane 可以避免一次丢包阻塞后续所有小包。
+func (q *Queue) reserveLocked(now int64) {
+	mixed := q.xAt > 0 && now-q.xAt < reserveFor && q.fullAt > 0 && now-q.fullAt < reserveFor
+	if mixed && len(q.slots) >= reserveLanes {
+		if q.special == nil {
+			q.special = q.slots[len(q.slots)-1]
+			q.special.reserved.Store(true)
+		}
+	} else if q.special != nil {
+		q.special.reserved.Store(false)
+		q.special = nil
+	}
+}
+
+func (q *Queue) expressLocked() bool {
+	for _, f := range q.active {
+		if f.express.count > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// workLocked 报告是否有 s 可以发送的数据。
+func (q *Queue) workLocked(s *Slot) bool {
+	if s == q.special {
+		return q.expressLocked()
+	}
+	return q.bytes > 0
+}
+
 // Attach 注册一条 lane 连接。
-func (q *Queue) Attach() *Slot { return &Slot{wake: make(chan struct{}, 1)} }
+func (q *Queue) Attach() *Slot {
+	s := &Slot{wake: make(chan struct{}, 1)}
+	q.mu.Lock()
+	q.slots = append(q.slots, s)
+	q.mu.Unlock()
+	return s
+}
 
 // Detach 注销 lane 连接并让阻塞中的 Pull 返回。
 func (q *Queue) Detach(s *Slot) {
@@ -315,14 +384,12 @@ func (q *Queue) Detach(s *Slot) {
 		return
 	}
 	s.closed = true
-	if s.idle {
-		s.idle = false
-		for i, v := range q.idle {
-			if v == s {
-				q.idle = append(q.idle[:i], q.idle[i+1:]...)
-				break
-			}
-		}
+	q.dropIdleLocked(s)
+	if i := slices.Index(q.slots, s); i >= 0 {
+		q.slots = slices.Delete(q.slots, i, i+1)
+	}
+	if q.special == s {
+		q.special = nil // 下次提交时会另选一条
 	}
 	if q.gather == s {
 		q.gather = nil
@@ -352,7 +419,7 @@ func (q *Queue) Pull(s *Slot, out []Packet, maxBytes int, idleFor, gather time.D
 			q.mu.Unlock()
 			return out, false
 		}
-		if gather > 0 && q.rate > gatherMinRate && q.bytes > 0 && q.bytes < maxBytes && q.gather == nil {
+		if gather > 0 && q.rate > gatherMinRate && q.bytes > 0 && q.bytes < maxBytes && q.gather == nil && s != q.special {
 			q.gatherLocked(s, maxBytes, gather)
 			if q.closed || s.closed {
 				q.mu.Unlock()
@@ -378,20 +445,14 @@ func (q *Queue) Pull(s *Slot, out []Packet, maxBytes int, idleFor, gather time.D
 		case <-timer.C:
 			q.mu.Lock()
 			if s.idle {
-				s.idle = false
-				for i, v := range q.idle {
-					if v == s {
-						q.idle = append(q.idle[:i], q.idle[i+1:]...)
-						break
-					}
-				}
+				q.dropIdleLocked(s)
 			} else { // 与唤醒竞争：消费掉信号，避免遗留到下一次
 				select {
 				case <-s.wake:
 				default:
 				}
 			}
-			if q.bytes > 0 && !q.closed && !s.closed {
+			if q.workLocked(s) && !q.closed && !s.closed {
 				timer = nil // 已触发，下一轮重新计时
 				continue
 			}
@@ -467,6 +528,15 @@ func (q *Queue) takeLocked(s *Slot, out []Packet, maxBytes int) []Packet {
 			taken += len(e.data)
 		}
 	}
+	if s == q.special {
+		if q.reserveLocked(now); s == q.special {
+			q.accountLocked(now, taken)
+			if q.lossy && len(out) > first {
+				q.duplicateLocked(s, out[first:], now)
+			}
+			return out
+		}
+	}
 	// 有序数据：会话间 DRR。
 	for len(q.active) > 0 && budget > 0 {
 		f := q.active[0]
@@ -503,6 +573,9 @@ func (q *Queue) takeLocked(s *Slot, out []Packet, maxBytes int) []Packet {
 			f.deficit += drrQuantum
 			q.active = append(q.active[1:], f)
 		}
+	}
+	if q.anyBulkLocked() {
+		q.fullAt = now
 	}
 	q.accountLocked(now, taken)
 	if q.lossy && len(out) > first {

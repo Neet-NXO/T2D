@@ -10,8 +10,8 @@ import (
 const (
 	// UDPBuffer 是 UDP 套接字的内核缓冲。
 	UDPBuffer = 16 << 20
-	// Lanes 是每个方向的 TCP 连接数。
-	Lanes = 4
+	// Lanes 是每个方向的 TCP 连接数。小包与大块数据并存时，其中一条专供小包使用。
+	Lanes = 5
 	// FallbackLanes 是发送端无法使用 BBR、只能依赖 CUBIC 时的连接数：
 	// CUBIC 单连接在有损链路上的吞吐与 1/sqrt(丢包率) 成正比，只能靠更多连接分摊丢包的影响。
 	FallbackLanes = 16

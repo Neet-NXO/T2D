@@ -120,6 +120,7 @@ func Query(c syscall.RawConn) (Info, bool) {
 		Delivered:    uint64(ti.Delivered),
 		Retrans:      uint64(ti.Total_retrans),
 		Segments:     uint64(ti.Data_segs_out),
+		Sent:         ti.Bytes_sent,
 		MSS:          int(ti.Snd_mss),
 		Unsent:       int(ti.Notsent_bytes),
 	}

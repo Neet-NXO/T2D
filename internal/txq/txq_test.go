@@ -250,3 +250,89 @@ func BenchmarkAddPull(b *testing.B) {
 		Release(out)
 	}
 }
+
+// 小包与积压的大块数据并存时，留出一条 lane 专供小包；并存状态结束后它恢复承载大块数据。
+func TestReservedLaneForExpress(t *testing.T) {
+	q := New(0)
+	f := NewFlow(1)
+	slots := make([]*Slot, reserveLanes)
+	for i := range slots {
+		slots[i] = q.Attach()
+	}
+	last := slots[len(slots)-1]
+	bulk := func(n int) {
+		for i := 0; i < n; i++ {
+			add(q, f, wg(4, 1400))
+		}
+	}
+	bulk(50)
+	add(q, f, wg(4, 100))
+	if last.Reserved() {
+		t.Fatal("reserved before any backlog was observed")
+	}
+	p, _ := q.Pull(slots[0], nil, 3000, time.Second, 0) // 取走后仍有积压
+	Release(p)
+	add(q, f, wg(4, 100))
+	if !last.Reserved() {
+		t.Fatal("no lane reserved with express and bulk traffic mixed")
+	}
+	p, ok := q.Pull(last, nil, 64<<10, time.Second, 0)
+	if !ok || len(p) != 1 || p[0].Kind != wire.KindExpress {
+		t.Fatalf("reserved lane pulled %d packets, want the express one only", len(p))
+	}
+	Release(p)
+	// 只剩大块数据：专用 lane 不取，且到时仍会返回以发送保活
+	start := time.Now()
+	p, ok = q.Pull(last, nil, 64<<10, 30*time.Millisecond, 0)
+	if !ok || len(p) != 0 || time.Since(start) < 25*time.Millisecond {
+		t.Fatalf("ok=%v n=%d after %v", ok, len(p), time.Since(start))
+	}
+	// 小包到来时优先唤醒专用 lane，且不影响其它 lane 取大块数据
+	got := make(chan []Packet, 1)
+	go func() {
+		p, _ := q.Pull(last, nil, 64<<10, 5*time.Second, 0)
+		got <- p
+	}()
+	for idle := false; !idle; time.Sleep(time.Millisecond) {
+		q.mu.Lock()
+		idle = last.idle
+		q.mu.Unlock()
+	}
+	add(q, f, wg(4, 1400), wg(4, 120))
+	select {
+	case p := <-got:
+		if len(p) != 1 || len(p[0].Data) != 120 {
+			t.Fatalf("reserved lane got %d packets", len(p))
+		}
+		Release(p)
+	case <-time.After(time.Second):
+		t.Fatal("reserved lane was not woken for an express packet")
+	}
+	// 小包停止一段时间后恢复
+	q.mu.Lock()
+	q.xAt -= 2 * reserveFor
+	q.mu.Unlock()
+	bulk(1)
+	if last.Reserved() {
+		t.Fatal("lane still reserved without express traffic")
+	}
+	if p, _ = q.Pull(last, nil, 3000, time.Second, 0); len(p) == 0 || p[0].Kind != wire.KindData {
+		t.Fatal("released lane must carry bulk data again")
+	}
+	Release(p)
+	// 专用 lane 断开后不得再被引用
+	q.mu.Lock()
+	q.xAt, q.fullAt = q.now(), q.now()
+	q.mu.Unlock()
+	bulk(1)
+	if !last.Reserved() {
+		t.Fatal("not reserved again")
+	}
+	q.Detach(last)
+	bulk(1)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.special != nil || len(q.slots) != reserveLanes-1 {
+		t.Fatalf("special=%v slots=%d after detach", q.special, len(q.slots))
+	}
+}

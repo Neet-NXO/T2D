@@ -50,7 +50,7 @@ func (s *Sender) Run(c *lane.Conn) error {
 	s.mu.Lock()
 	s.gov.join(share)
 	s.mu.Unlock()
-	werr := c.WriteLoop(s.Queue, func(prev, cur tcpopt.Info) lane.Advice { return s.report(share, prev, cur, c.Sharded()) })
+	werr := c.WriteLoop(s.Queue, func(prev, cur tcpopt.Info) lane.Advice { return s.report(share, prev, cur, c.Sharded(), c.Reserved()) })
 	s.mu.Lock()
 	s.gov.leave(share)
 	s.mu.Unlock()
@@ -59,7 +59,7 @@ func (s *Sender) Run(c *lane.Conn) error {
 }
 
 // report 汇总一条 lane 的 TCP 状态，返回对它的指令。
-func (s *Sender) report(l *laneShare, prev, cur tcpopt.Info, sharded bool) lane.Advice {
+func (s *Sender) report(l *laneShare, prev, cur tcpopt.Info, sharded, reserved bool) lane.Advice {
 	retrans := cur.Retrans - prev.Retrans
 	s.retrans.Add(retrans)
 	s.segments.Add(cur.Segments - prev.Segments)
@@ -68,7 +68,8 @@ func (s *Sender) report(l *laneShare, prev, cur tcpopt.Info, sharded bool) lane.
 	if retrans > 0 {
 		s.lossAt = now
 	}
-	if cur.RTT > 0 {
+	l.reserved = reserved
+	if cur.RTT > 0 && !reserved {
 		if s.rtt == 0 {
 			s.rtt = cur.RTT
 		} else {

@@ -36,10 +36,14 @@ const (
 
 	recordTarget = 16 << 10  // 单条记录的目标明文长度
 	readChunk    = 256 << 10 // 单次 read 的最大长度
-	minUnsent    = 8 << 10
+	minUnsent    = 4 << 10
 	maxUnsent    = 1 << 20
 	maxQuantum   = 128 << 10
-	unsentWindow = 8 * time.Millisecond // 内核中允许积压的未发送数据（按发送速率折算）
+	// unsentWindow 是内核中允许积压的未发送数据（按发送速率折算）。快速通道的小包也要排在它后面，
+	// 因此它直接就是链路跑满时小包多出的时延。
+	unsentWindow = 2 * time.Millisecond
+	// 基于丢包的拥塞控制只有把窗口真正用满才会增窗，需要更多积压
+	unsentWindowLoss = 8 * time.Millisecond
 
 	wanRTT      = 2 * time.Millisecond // RTT 高于此值才值得为拥塞窗口余量做额外检查
 	minRoomPoll = time.Millisecond     // 拥塞窗口已满时的重查间隔，按 RTT/32 缩放
@@ -70,6 +74,7 @@ type Conn struct {
 	quantum int
 	unsent  int
 	pace    uint64
+	slot    atomic.Pointer[txq.Slot]
 	// probesRTT 表示该连接使用 BBR，会周期性地把拥塞窗口压到最低。
 	probesRTT bool
 	lastTune  time.Time
@@ -570,7 +575,11 @@ func (c *Conn) apply(now time.Time, info tcpopt.Info, report PathFunc) {
 	info.Startup = c.probesRTT && tcpopt.InStartup(c.rc)
 	c.info = info
 	rate := float64(max(info.PacingRate, info.DeliveryRate))
-	unsent := min(max(int(rate*unsentWindow.Seconds()), minUnsent), maxUnsent)
+	window := unsentWindow
+	if !c.probesRTT {
+		window = unsentWindowLoss
+	}
+	unsent := min(max(int(rate*window.Seconds()), minUnsent), maxUnsent)
 	// 变化不大时不必再做系统调用
 	if unsent > c.unsent*5/4 || unsent < c.unsent*3/4 {
 		c.unsent = unsent
@@ -590,10 +599,17 @@ func (c *Conn) apply(now time.Time, info tcpopt.Info, report PathFunc) {
 	}
 }
 
+// Reserved 报告该 lane 当前是否只承载快速通道的小包。
+func (c *Conn) Reserved() bool {
+	s := c.slot.Load()
+	return s != nil && s.Reserved()
+}
+
 // WriteLoop 持续从队列取数据发送，直到出错或队列/连接关闭。
 func (c *Conn) WriteLoop(q *txq.Queue, report PathFunc) error {
 	defer c.Close()
 	slot := q.Attach()
+	c.slot.Store(slot)
 	defer q.Detach(slot)
 	c.addOnClose(func() { q.Detach(slot) })
 	c.probesRTT = strings.HasPrefix(c.Congestion(), "bbr")
@@ -668,7 +684,9 @@ func (c *Conn) encode(pkts []txq.Packet, ping bool) []byte {
 	for i := range pkts {
 		p := &pkts[i]
 		used := len(buf) - start - wire.RecordHeader
-		if used > 0 && used+wire.FrameHeader+len(p.Data) > recordTarget {
+		// 整条记录收齐后才能解密，小包单独成一条，不必等后面的大块数据
+		express := i > 0 && pkts[i-1].Kind == wire.KindExpress && p.Kind != wire.KindExpress
+		if used > 0 && (express || used+wire.FrameHeader+len(p.Data) > recordTarget) {
 			buf = c.sealRecord(buf, start)
 			start = len(buf)
 			c.tx.ends = append(c.tx.ends, start)

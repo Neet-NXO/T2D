@@ -440,9 +440,7 @@ func (b *Buffer) Close() {
 		}
 	}
 	b.held, b.heldB = 0, 0
-	if !b.delivering {
-		release(b.out)
-	}
+	release(b.out) // 正在投递的那一批已经从 out 中取走，由投递者归还
 	b.out, b.outB = nil, 0
 	b.drained.Broadcast()
 }

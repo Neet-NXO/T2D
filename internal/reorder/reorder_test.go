@@ -293,6 +293,11 @@ func TestConcurrentLanes(t *testing.T) {
 		close(ch[i])
 	}
 	wg.Wait()
+	h.Buffer.mu.Lock() // 积压较多时由独立协程投递，关闭会丢弃尚未投递的数据
+	for h.delivering {
+		h.drained.Wait()
+	}
+	h.Buffer.mu.Unlock()
 	h.Close()
 	h.push(total) // 关闭后安全忽略
 	h.mu.Lock()
