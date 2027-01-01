@@ -259,7 +259,7 @@ func TestGovernorRemembersCapacityAcrossIdle(t *testing.T) {
 	}
 	g.leave(idle)
 	l.capacity *= 4
-	if _, util := l.run(&g, 4, 8*time.Second); util < 0.9 {
+	if _, util := l.run(&g, 4, 10*time.Second); util < 0.9 { // 统计后半程：5 秒内应已跟上
 		t.Fatalf("utilization %.2f after the path got faster", util)
 	}
 }

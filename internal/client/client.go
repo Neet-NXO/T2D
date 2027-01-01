@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"t2d/internal/coalesce"
 	"t2d/internal/config"
 	"t2d/internal/crypto"
 	"t2d/internal/lane"
@@ -279,6 +280,7 @@ func (c *Client) readUDP() {
 		last           *session
 		lastFrom       netip.AddrPort
 		packets, bytes int
+		reads          coalesce.Reader
 	)
 	for {
 		now := time.Now().UnixNano()
@@ -304,6 +306,7 @@ func (c *Client) readUDP() {
 		batch.Commit()
 		if packets > 0 {
 			c.stats.Received(packets, bytes)
+			reads.Pause(packets)
 		}
 		if err != nil {
 			if c.ctx.Err() != nil || udpio.IsClosed(err) {

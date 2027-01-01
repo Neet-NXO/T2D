@@ -55,3 +55,26 @@ func TestHysteresisAndQuota(t *testing.T) {
 }
 
 func TestBusyIsCallable(t *testing.T) { _ = Busy() }
+
+func TestSingleProcOnlyUnderLightLoad(t *testing.T) {
+	var s scaler
+	for i := 0; i < procsCalm; i++ {
+		s.step(0.1)
+	}
+	if !s.single {
+		t.Fatal("light load should use a single proc")
+	}
+	for i := 0; i < 50; i++ {
+		if s.step(0.3) {
+			t.Fatal("must not flap inside the hysteresis band")
+		}
+	}
+	if !s.step(0.5) || s.single {
+		t.Fatal("must scale up on the first busy sample")
+	}
+	for i := 0; i < 3*procsCalm; i++ { // 间歇性负载：不收回
+		if load := 0.1 + float64(i%10)/20; s.step(load) {
+			t.Fatal("must not scale down between bursts")
+		}
+	}
+}

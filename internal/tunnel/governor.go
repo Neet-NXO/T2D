@@ -49,6 +49,7 @@ type governor struct {
 	swell    time.Duration // 脉冲期间的最长排队
 	rest     time.Duration // 满载巡航、没有排队时 RTT 高出基线的部分
 	restN    int
+	spare    float64 // 上个窗口没有用满的带宽
 	yieldTo  time.Time
 
 	congested     time.Time // 最近一次观察到排队
@@ -223,6 +224,7 @@ func (g *governor) update(now time.Time, l *laneShare, prev, cur tcpopt.Info, ba
 			s.acked, s.span = 0, 0
 		}
 		g.waiting = 0
+		g.spare = max(0, g.cap-rate)
 		g.start, g.acked, g.rttSum, g.rttSq, g.rttN = now, 0, 0, 0, 0
 	}
 	if l.reserved {
@@ -235,6 +237,11 @@ func (g *governor) update(now time.Time, l *laneShare, prev, cur tcpopt.Info, ba
 			share = 1 / float64(len(g.lanes))
 		}
 		rate = g.cap * share
+		if g.lossOn {
+			// 随机丢包会让各 lane 频繁地短暂停顿；没有队列垫底时，空出的带宽必须由其它 lane 立即补上。
+			// 各 lane 都会拿到这部分，合计可能超发，因此无损链路上不这样做
+			rate += g.spare
+		}
 	}
 	if l.startup {
 		// 已到顶却仍停在 STARTUP：以它自己的峰值速率为上限，让内核中始终有数据可发，
@@ -356,7 +363,8 @@ func (g *governor) threshold(rate float64) time.Duration {
 		return strict
 	}
 	// 已经限速：满载时分段与确认的开销、以及抖动本身都会使平均 RTT 高于基线，以巡航时的水平为起点
-	if g.drain > 0 || g.waiting > 0 && rate < 0.95*g.cap {
+	// 有随机丢包时，加速上探期间速率跟不上上限多半是 BBR 还没来得及响应，不足为凭
+	if g.drain > 0 || g.waiting > 0 && rate < 0.95*g.cap && !(g.probe > 0 && g.lossOn) {
 		strict = max(3*time.Millisecond, g.minRTT/32) + g.jitter()
 	}
 	return strict + min(g.rest, g.jitter()+5*time.Millisecond)
@@ -406,8 +414,8 @@ func (g *governor) step(now time.Time, rate float64, queued time.Duration) {
 	case g.seen == 1:
 		// 交付速率达到了上限，就不能说明带宽变小，不得据此下调，否则抖动会使它越调越低
 		if g.measured = g.cap == 0 || rate < 0.95*g.cap; g.measured {
-			g.coarse = g.cap == 0
-			g.verify = g.coarse || rate < 0.9*g.base
+			g.coarse = g.cap == 0 && g.starting()
+			g.verify = g.cap == 0 || math.Abs(rate/g.base-1) > 0.1
 			g.base = rate
 		} else {
 			g.base = max(0.98*g.base, min(rate, g.base)) // 也可能是上限略高于瓶颈带宽，缓慢积起了队列
@@ -474,7 +482,7 @@ func (g *governor) cruise(now time.Time, rate float64, queued time.Duration) {
 		}
 		g.coarse = false
 	case g.probe > 0:
-		if rate < 0.7*g.cap && g.waiting <= 0 { // 业务量不足，上限没有起作用，不能据此认为还有余量
+		if rate < 0.7*g.cap { // 业务量不足，或 BBR 还没跟上：上限没有起作用，不能据此认为还有余量
 			break
 		}
 		if g.cap *= 1 + g.probe; g.cap > 2*max(g.base, rate) {
@@ -494,6 +502,8 @@ func (g *governor) cruise(now time.Time, rate float64, queued time.Duration) {
 		} else {
 			g.dwell = now.Add(govDwell)
 		}
+	case !now.Before(g.dwell) && g.waiting > 0 && g.lossOn:
+		g.probe = govProbeMin // 有随机丢包时各 lane 来不及响应短促的脉冲，直接加速上探
 	case !now.Before(g.dwell) && g.waiting > 0:
 		g.cap, g.pulse, g.best, g.swell = g.base*(1+govPulse), 3, 0, 0
 	case rate > 0.9*g.cap:

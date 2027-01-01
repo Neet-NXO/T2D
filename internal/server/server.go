@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"t2d/internal/coalesce"
 	"t2d/internal/config"
 	"t2d/internal/crypto"
 	"t2d/internal/lane"
@@ -310,6 +311,7 @@ func (s *Server) readBackend(p *peer, sess *session) {
 	defer s.wg.Done()
 	rx := sess.conn.NewRx()
 	batch := p.down.Queue.NewBatch()
+	var reads coalesce.Reader
 	for {
 		packets, bytes := 0, 0
 		_, err := rx.Read(func(b *udpio.Packet) {
@@ -328,6 +330,7 @@ func (s *Server) readBackend(p *peer, sess *session) {
 			sess.last.Store(time.Now().UnixNano())
 		}
 		if err == nil {
+			reads.Pause(packets)
 			continue
 		}
 		if udpio.IsClosed(err) {

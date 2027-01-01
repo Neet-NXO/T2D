@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,6 +13,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"t2d/internal/cpuload"
 )
 
 const (
@@ -160,7 +161,7 @@ func filter(g group) []unix.SockFilter {
 
 func open(g group) (*tap, error) {
 	t := &tap{g: g, flows: map[key]Handler{}}
-	readers := min(maxReaders, runtime.GOMAXPROCS(0))
+	readers := min(maxReaders, cpuload.Procs)
 	id := int(fanoutID.Add(1)+uint32(os.Getpid())) & 0xffff
 	for i := 0; i < readers; i++ {
 		f, err := openSocket(g, id, readers > 1)

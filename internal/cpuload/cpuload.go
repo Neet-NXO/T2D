@@ -4,7 +4,6 @@
 package cpuload
 
 import (
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,7 +40,7 @@ func Busy() bool {
 	now := time.Now()
 	if t := m.next.Load(); now.UnixNano() >= t && m.next.CompareAndSwap(t, now.Add(interval).UnixNano()) {
 		if s, ok := read(now); ok {
-			m.update(s, runtime.GOMAXPROCS(0))
+			m.update(s, Procs)
 		}
 	}
 	return m.busy.Load()
