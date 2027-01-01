@@ -19,6 +19,8 @@ const (
 	MaxLanes = 16
 	// DialTimeout 是单次 TCP 建连超时。
 	DialTimeout = 10 * time.Second
+	// FamilyFallback 是域名双栈解析时，首选地址族无响应后改试另一地址族的等待时间。
+	FamilyFallback = 1500 * time.Millisecond
 	// KeepAlive 是内核 TCP keepalive 间隔（应用层另有保活帧）。
 	KeepAlive = 30 * time.Second
 	// StatsInterval 是统计日志间隔。

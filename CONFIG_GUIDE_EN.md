@@ -65,6 +65,24 @@ Common optional fields:
 - You can run upstream on IPv4 and downstream on IPv6.
 - You can also route each direction via different ISPs or policy routes.
 
+For example, upstream over IPv4 only and downstream over IPv6 only:
+
+```json
+"upstream_port": "0.0.0.0:9001",
+"downstream_port": "[::]:9002"
+```
+
+```json
+"server_upstream": "203.0.113.10:9001",
+"server_downstream": "[2001:db8::10]:9002"
+```
+
+Address forms:
+- IPv6 addresses need brackets; link-local addresses also need the interface, for example `[fe80::1%eth0]:9001`.
+- `upstream_port` / `downstream_port`: `:9001` accepts IPv4 and IPv6, `0.0.0.0:9001` IPv4 only, `[::]:9001` IPv6 only.
+- `listen_addr`: `:51820` and `[::]:51820` accept both families, `0.0.0.0:51820` IPv4 only. With a wildcard listener, replies always leave from the address the peer contacted, which matters on hosts with several IPv6 addresses.
+- For host names with both record types the preferred family (usually IPv6) is used, falling back to the other one after 1.5 seconds without an answer. To pin a family, use a literal address or a name with a single record type.
+
 ## 5) Minimal Examples
 
 Use repository examples directly:

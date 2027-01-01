@@ -199,11 +199,14 @@ func tcpAddrPort(a net.Addr) netip.AddrPort {
 // early 处理旁路读到的段：它们已经到达本机，但可能仍被内核扣在乱序队列中。
 // 它只是加速：任何失败都不影响按序路径。
 type early struct {
-	s *sink
+	mu sync.Mutex // 连接可能在多个读取协程之间迁移，见 sniff.Handler
+	s  *sink
 }
 
 // Segment 实现 sniff.Handler。
 func (e *early) Segment(b []byte) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	c := e.s.c
 	for len(b) > 0 {
 		sh, n, ok, err := fec.Parse(b)
@@ -224,7 +227,11 @@ func (e *early) Segment(b []byte) {
 }
 
 // Flush 实现 sniff.Handler。
-func (e *early) Flush() { e.s.flush() }
+func (e *early) Flush() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.s.flush()
+}
 
 func (c *Conn) startEarly(h Receiver) {
 	detach, err := sniff.Attach(sniff.Flow{

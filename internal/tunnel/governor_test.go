@@ -159,7 +159,7 @@ func TestSharesSumToOne(t *testing.T) {
 }
 
 func TestHoldFor(t *testing.T) {
-	for rtt, want := range map[time.Duration]time.Duration{0: minHold, 80 * time.Millisecond: 260 * time.Millisecond, time.Second: maxHold} {
+	for rtt, want := range map[time.Duration]time.Duration{0: minHold, 80 * time.Millisecond: 290 * time.Millisecond, time.Second: maxHold} {
 		if got := HoldFor(rtt); got != want {
 			t.Errorf("rtt=%v hold=%v want %v", rtt, got, want)
 		}

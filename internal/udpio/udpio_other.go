@@ -24,7 +24,7 @@ func (r *Rx) Read(fn PacketFunc) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	fn(r.buf[:n], netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), nil)
+	fn(&Packet{Data: r.buf[:n], From: netip.AddrPortFrom(from.Addr().Unmap(), from.Port())})
 	return 1, nil
 }
 
@@ -34,8 +34,8 @@ type Tx struct{ c *Conn }
 // NewTx 创建发送状态。
 func (c *Conn) NewTx() *Tx { return &Tx{c: c} }
 
-// Send 把一组数据报发往同一目的地址；to 无效时表示套接字已连接。
-func (t *Tx) Send(pkts [][]byte, to netip.AddrPort) (int, error) {
+// Send 把一组数据报发往同一目的地址；to 无效时表示套接字已连接。本平台忽略 from。
+func (t *Tx) Send(pkts [][]byte, to netip.AddrPort, _ Local) (int, error) {
 	done := 0
 	var lastErr error
 	for _, p := range pkts {

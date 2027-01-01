@@ -20,7 +20,8 @@ type Flow struct {
 	Accepted bool
 }
 
-// Handler 处理旁路读到的数据；同一条连接始终由同一个协程串行调用。
+// Handler 处理旁路读到的数据。实现必须可比较（通常为指针），并且必须可并发调用：
+// 一条连接绝大多数时候由同一个协程处理，但读取协程增加、或 TCP 超时重传后重算流哈希时，会迁移到另一个协程。
 type Handler interface {
 	// Segment 处理一段连续的 TCP 载荷（可能是 GRO 聚合后的多个段），仅在调用期间有效。
 	Segment(payload []byte)

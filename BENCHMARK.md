@@ -27,7 +27,7 @@
 - 除特别说明外，系统参数为主流发行版出厂值：`rmem_max`/`wmem_max` = 212992，默认拥塞算法 CUBIC。T2D 以 root 运行，加密为 aes-128-gcm。
 - 第一部分（200Mbps 级别）的吞吐测试每次持续 12 秒（另有 3 秒预热），重复 3 次；波动较大的 3%、10% 丢包和 20ms RTT 的 CUBIC 场景重复 9 次。表中为中位数，括号内为最小～最大值。
 - 内层 CUBIC 的波动来自算法本身：它在高时延链路上增窗很慢，十几秒内能达到的速率取决于起步阶段是否顺利，持续时间更长的传输会更接近上限。
-- 这台机器没有 IPv6，因此 **IPv6 路径没有实测**，只是代码支持。
+- 这台机器启动时禁用了 IPv6，以上两部分均为 IPv4；IPv6 在虚拟机中单独验证，见第三部分。
 - 旧版在没有 IPv6 的主机上无法监听 `:9001` 这类地址，测试中改用 `0.0.0.0:9001`。
 
 变体说明：
@@ -368,6 +368,31 @@
 
 共 140 次测试。
 
+## 第三部分：IPv6
+
+在 QEMU 软件模拟的虚拟机中运行 Ubuntu 6.8 内核，使用内核自带的 `sch_netem` 和**内核态 WireGuard**。软件模拟很慢，链路因此限制为 40Mbps；绝对值没有意义，目的是确认各种地址族组合功能正确、表现一致。
+
+隧道内单条 CUBIC TCP，RTT 40ms，丢包 1%：
+
+| 组合 | 吞吐 Mbps |
+|---|---|
+| WireGuard 直连，IPv4 / IPv6 | 2.5 / 3.3 |
+| T2D 全 IPv4 | 25.8 |
+| T2D 全 IPv6 | 23.6 |
+| T2D 上行 IPv4、下行 IPv6 | 26.0 |
+| T2D 上行 IPv6、下行 IPv4，隧道内为 IPv6 | 22.8 |
+
+3Mbps 恒速 UDP，RTT 40ms，丢包 3%，单向时延（物理值 20ms）：
+
+| 组合 | 业务丢包 | p50 ms | p95 ms | p99 ms |
+|---|---|---|---|---|
+| IPv4 | 0% | 26 | 31 | 38 |
+| IPv4，无 `CAP_NET_RAW` | 0% | 27 | 79 | 91 |
+| IPv6 | 0% | 27 | 35 | 69 |
+| IPv6，无 `CAP_NET_RAW` | 0% | 24 | 79 | 104 |
+
+另外验证了：三种监听写法的地址族隔离、通配监听时的回包源地址、链路本地地址、域名双栈时优先 IPv6 以及不通时回退 IPv4。
+
 ## 复现
 
 需要 root、`/dev/net/tun`、iproute2、iperf3、wireguard-tools 和 Go。脚本使用独立的网络命名空间；运行期间会临时修改 `net.core.{r,w}mem_max` 与 `net.ipv4.tcp_allowed_congestion_control`，结束后恢复。
@@ -384,6 +409,12 @@ python3 bench/run.py --t2d new=build/T2D --t2d old=/path/to/old/t2d --suite loss
 
 ```bash
 python3 bench/report.py build/bench/results.jsonl
+```
+
+IPv6 与混合地址族（需要内核启用 IPv6、netem 和 WireGuard，主流发行版均满足）：
+
+```bash
+python3 bench/ipv6.py --t2d build/T2D --udpbench build/bench/udpbench
 ```
 
 万兆套件（约 40 分钟；旧版内存失控时会被自动终止）：

@@ -6,6 +6,7 @@
 package reorder
 
 import (
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,6 +96,8 @@ type Buffer struct {
 	xseen   *seen
 	xmax    uint32
 	xinit   bool
+	alive   int64 // 最近一次收到窗口内有序数据的时刻
+	xalive  int64 // 同上，快速数据
 
 	timer  *time.Timer
 	armed  bool
@@ -130,7 +133,7 @@ func (b *Buffer) Push(items []Item) {
 		release(items)
 		return
 	}
-	now := int64(-1)
+	now := b.now()
 	for i := range items {
 		it := &items[i]
 		if !b.started {
@@ -138,6 +141,20 @@ func (b *Buffer) Push(items []Item) {
 			b.next = it.Seq
 		}
 		d := int32(it.Seq - b.next)
+		if d >= maxWindow || d <= -maxWindow {
+			if b.foreign(now, b.alive) {
+				b.resync(it)
+				b.alive = now
+			} else {
+				b.stats.Late.Add(1)
+				b.enqueue(*it)
+			}
+			continue
+		}
+		b.alive = now
+		if d <= -b.seen.size() {
+			b.seen.grow(nextPow2(int(-d)+1), b.next)
+		}
 		switch {
 		case d == 0:
 			b.emit(it.Seq, it.Data, it.Ref)
@@ -145,12 +162,7 @@ func (b *Buffer) Push(items []Item) {
 				b.drain()
 			}
 		case d > 0:
-			if now < 0 {
-				now = b.now()
-			}
 			b.park(it, int(d), now)
-		case d <= -b.seen.size():
-			b.resync(it) // 远远落后于窗口：对端重建了会话
 		case b.seen.has(it.Seq):
 			b.stats.Duplicates.Add(1)
 			it.Ref.Release()
@@ -172,14 +184,22 @@ func (b *Buffer) PushExpress(items []Item) {
 		release(items)
 		return
 	}
+	now := b.now()
 	for i := range items {
 		it := &items[i]
 		if !b.xinit {
 			b.xinit = true
 			b.xmax = it.Seq - 1
 		}
-		switch d := int32(it.Seq - b.xmax); {
-		case d >= b.xseen.size() || d <= -b.xseen.size(): // 跳变超过窗口：对端重建了会话
+		d := int32(it.Seq - b.xmax)
+		if d <= -b.xseen.size() && !b.foreign(now, b.xalive) {
+			b.stats.Late.Add(1)
+			b.enqueue(*it)
+			continue
+		}
+		b.xalive = now
+		switch {
+		case d >= b.xseen.size() || d <= -b.xseen.size():
 			b.xseen.reset()
 			b.xmax = it.Seq
 		case d > 0:
@@ -197,6 +217,15 @@ func (b *Buffer) PushExpress(items []Item) {
 	}
 	b.flush()
 }
+
+// foreign 判断窗口之外的序号是否意味着对端重建了会话（会话过期后重建，或对端进程重启）。
+//
+// 不能只看序号距离：万兆下 1 秒就有近百万个包，一条停滞的 lane 恢复后送来的数据可能落后很远。
+// 若因此重新同步，窗口会在新旧位置之间来回跳动，丢弃大量正常数据。
+// 只有在一段时间内完全没有窗口内的数据时，才能断定旧的序号空间已经作废。
+func (b *Buffer) foreign(now, alive int64) bool { return now-alive > b.hold.Load() }
+
+func nextPow2(n int) int { return 1 << bits.Len(uint(n-1)) }
 
 // emit 投递 next 并前移窗口。
 func (b *Buffer) emit(seq uint32, data []byte, ref *bufpool.Chunk) {
@@ -247,10 +276,6 @@ func (b *Buffer) resync(it *Item) {
 }
 
 func (b *Buffer) park(it *Item, d int, now int64) {
-	if d >= maxWindow {
-		b.resync(it)
-		return
-	}
 	if d >= len(b.ring) {
 		b.grow(d + 1)
 	}

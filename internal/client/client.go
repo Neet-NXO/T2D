@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"t2d/internal/bufpool"
 	"t2d/internal/config"
 	"t2d/internal/crypto"
 	"t2d/internal/lane"
@@ -33,7 +32,9 @@ type session struct {
 	flow *txq.Flow
 	rx   *reorder.Buffer
 	last atomic.Int64
-	dead atomic.Bool // 已过期；读协程据此放弃缓存的指针
+	// local 是对端访问本机时使用的地址，回包必须从它发出。
+	local atomic.Pointer[udpio.Local]
+	dead  atomic.Bool // 已过期；读协程据此放弃缓存的指针
 }
 
 // Client 客户端结构
@@ -72,8 +73,8 @@ func New(cfg *config.Config) (*Client, error) {
 		return nil, fmt.Errorf("downstream_crypto: %w", err)
 	}
 	for name, v := range map[string]string{"listen_addr": cfg.ListenAddr, "server_upstream": cfg.ServerUpstream, "server_downstream": cfg.ServerDownstream} {
-		if v == "" {
-			return nil, fmt.Errorf("%s is required in client mode", name)
+		if err := config.CheckAddr(name, v); err != nil {
+			return nil, err
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -203,7 +204,12 @@ func (c *Client) maintainLane(role wire.Role, id int) {
 }
 
 func (c *Client) connect(addr string, suite *crypto.Suite, role wire.Role, id int) (*lane.Conn, *wire.HelloAck, error) {
-	d := net.Dialer{Timeout: config.DialTimeout, KeepAlive: config.KeepAlive, Control: tcpopt.Control(config.TCPBuffer())}
+	d := net.Dialer{
+		Timeout: config.DialTimeout, KeepAlive: config.KeepAlive, Control: tcpopt.Control(config.TCPBuffer()),
+		// 域名同时有 IPv6 与 IPv4 地址时优先前者，不通再换。默认只等 300ms，
+		// 在高时延或有丢包的链路上会让同一方向的 lane 随机散落到两个地址族。
+		FallbackDelay: config.FamilyFallback,
+	}
 	d.SetMultipathTCP(false)
 	nc, err := d.DialContext(c.ctx, "tcp", addr)
 	if err != nil {
@@ -277,18 +283,22 @@ func (c *Client) readUDP() {
 	for {
 		now := time.Now().UnixNano()
 		packets, bytes = 0, 0
-		_, err := rx.Read(func(p []byte, from netip.AddrPort, owner *bufpool.Chunk) {
+		_, err := rx.Read(func(p *udpio.Packet) {
 			packets++
-			bytes += len(p)
-			if len(p) > c.cfg.MaxPacketSize {
+			bytes += len(p.Data)
+			if len(p.Data) > c.cfg.MaxPacketSize {
 				c.stats.Errors.Add(1)
-				c.oversize.Warnf("Dropped %d-byte UDP packet from %s: exceeds max_packet_size=%d", len(p), from, c.cfg.MaxPacketSize)
+				c.oversize.Warnf("Dropped %d-byte UDP packet from %s: exceeds max_packet_size=%d", len(p.Data), p.From, c.cfg.MaxPacketSize)
 				return
 			}
-			if last == nil || from != lastFrom || last.dead.Load() {
-				last, lastFrom = c.sessionFor(from), from
+			if last == nil || p.From != lastFrom || last.dead.Load() {
+				last, lastFrom = c.sessionFor(p.From), p.From
 			}
-			batch.Add(last.flow, p, owner)
+			if l := last.local.Load(); l == nil || *l != p.Local {
+				local := p.Local
+				last.local.Store(&local)
+			}
+			batch.Add(last.flow, p.Data, p.Owner)
 			last.last.Store(now)
 		})
 		batch.Commit()
@@ -349,7 +359,11 @@ func (c *Client) onDownstream(kind wire.Kind, id uint32, items []reorder.Item) {
 }
 
 func (c *Client) deliver(s *session, tx *udpio.Tx, pkts [][]byte) {
-	n, err := tx.Send(pkts, s.addr)
+	var local udpio.Local
+	if l := s.local.Load(); l != nil {
+		local = *l
+	}
+	n, err := tx.Send(pkts, s.addr, local)
 	bytes := 0
 	for _, p := range pkts {
 		bytes += len(p)

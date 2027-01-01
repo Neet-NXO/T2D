@@ -25,7 +25,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"t2d/internal/bufpool"
 	"t2d/internal/udpio"
 )
 
@@ -176,7 +175,7 @@ func flood(c *udpio.Conn, to netip.AddrPort, size int, mbps float64, dur time.Du
 			seq++
 			put(pkts[i], kindData, 0, seq, now)
 		}
-		if _, err := tx.Send(pkts[:n], to); err != nil && udpio.IsClosed(err) {
+		if _, err := tx.Send(pkts[:n], to, udpio.Local{}); err != nil && udpio.IsClosed(err) {
 			return seq
 		}
 	}
@@ -197,15 +196,18 @@ func server(args []string) {
 	c.UDPConn()
 	rx, tx := c.NewRx(), c.NewTx()
 	var txMu sync.Mutex
+	var replyFrom udpio.Local
 	reply := func(b []byte, to netip.AddrPort) {
 		txMu.Lock()
-		_, _ = tx.Send([][]byte{b}, to)
+		_, _ = tx.Send([][]byte{b}, to, replyFrom)
 		txMu.Unlock()
 	}
 	r := &receiver{}
 	var lastStart uint64
 	for {
-		_, err := rx.Read(func(p []byte, from netip.AddrPort, _ *bufpool.Chunk) {
+		_, err := rx.Read(func(m *udpio.Packet) {
+			p, from := m.Data, m.From
+			replyFrom = m.Local
 			if len(p) < minSize {
 				return
 			}
@@ -282,7 +284,8 @@ func client(args []string) {
 	go func() {
 		rx := c.NewRx()
 		for {
-			_, err := rx.Read(func(p []byte, _ netip.AddrPort, _ *bufpool.Chunk) {
+			_, err := rx.Read(func(m *udpio.Packet) {
+				p := m.Data
 				if len(p) < minSize {
 					return
 				}
@@ -326,7 +329,7 @@ func client(args []string) {
 	ctl := c.NewTx()
 	ok := false
 	for i := 0; i < 100 && !ok; i++ {
-		_, _ = ctl.Send([][]byte{b}, netip.AddrPort{})
+		_, _ = ctl.Send([][]byte{b}, netip.AddrPort{}, udpio.Local{})
 		select {
 		case <-started:
 			ok = true
@@ -356,7 +359,7 @@ func client(args []string) {
 	time.Sleep(1500 * time.Millisecond)
 	put(b, kindStatRq, 0, sent, 0)
 	for i := 0; i < 100; i++ {
-		_, _ = ctl.Send([][]byte{b}, netip.AddrPort{})
+		_, _ = ctl.Send([][]byte{b}, netip.AddrPort{}, udpio.Local{})
 		select {
 		case js := <-stat:
 			os.Stdout.Write(append(js, '\n'))
@@ -373,7 +376,8 @@ func echo(c *udpio.Conn, size int, pps float64, dur time.Duration) {
 	go func() {
 		rx := c.NewRx()
 		for {
-			_, err := rx.Read(func(p []byte, _ netip.AddrPort, _ *bufpool.Chunk) {
+			_, err := rx.Read(func(m *udpio.Packet) {
+				p := m.Data
 				if len(p) < minSize || p[4] != kindEcho {
 					return
 				}
@@ -395,7 +399,7 @@ func echo(c *udpio.Conn, size int, pps float64, dur time.Duration) {
 	// 预热：建立会话
 	for i := 0; i < 5; i++ {
 		put(b, kindEcho, 0, uint64(1<<60)+uint64(i), nowNs())
-		_, _ = tx.Send([][]byte{b}, netip.AddrPort{})
+		_, _ = tx.Send([][]byte{b}, netip.AddrPort{}, udpio.Local{})
 		time.Sleep(200 * time.Millisecond)
 	}
 	start := nowNs()
@@ -408,7 +412,7 @@ func echo(c *udpio.Conn, size int, pps float64, dur time.Duration) {
 			_ = unix.Nanosleep(&ts, nil)
 		}
 		put(b, kindEcho, 0, seq, nowNs())
-		_, _ = tx.Send([][]byte{b}, netip.AddrPort{})
+		_, _ = tx.Send([][]byte{b}, netip.AddrPort{}, udpio.Local{})
 	}
 	time.Sleep(2 * time.Second)
 	mu.Lock()

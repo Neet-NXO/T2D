@@ -19,9 +19,10 @@ const (
 	pathInterval = 50 * time.Millisecond
 	lossMemory   = 30 * time.Second // 最近这段时间内出现过重传即视为有损链路
 
-	minHold     = 40 * time.Millisecond
+	minHold     = 80 * time.Millisecond
 	maxHold     = 800 * time.Millisecond
 	defaultHold = 300 * time.Millisecond
+	holdSlack   = 50 * time.Millisecond // 内核定时器与调度的余量；低 RTT 链路上它比 RTT 本身更重要
 )
 
 // Sender 是一个方向的发送端。
@@ -135,7 +136,7 @@ func (r *Receiver) ObserveRTT(rtt time.Duration) {
 
 // HoldFor 返回给定 RTT 对应的等待时间。
 func HoldFor(rtt time.Duration) time.Duration {
-	return min(max(rtt*3+20*time.Millisecond, minHold), maxHold)
+	return min(max(rtt*3+holdSlack, minHold), maxHold)
 }
 
 // Run 在一条 lane 上接收数据，阻塞直到连接结束。

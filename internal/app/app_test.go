@@ -38,10 +38,17 @@ type env struct {
 // newEnv 启动一个回显后端；回显内容前加上来源端口，用于验证会话隔离。
 func newEnv(t *testing.T, up, down config.CryptoConfig) *env {
 	t.Helper()
-	b, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	const host = "127.0.0.1"
+	return newEnvOn(t, up, down, host, host, host, host)
+}
+
+func newEnvOn(t *testing.T, up, down config.CryptoConfig, upHost, downHost, listenHost, backendHost string) *env {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", backendHost+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	b := pc.(*net.UDPConn)
 	t.Cleanup(func() { b.Close() })
 	go func() {
 		buf := make([]byte, 65536)
@@ -57,8 +64,8 @@ func newEnv(t *testing.T, up, down config.CryptoConfig) *env {
 	base := config.Config{ReconnectInterval: 1, ReconnectMaxInterval: 1, SessionTimeout: 300, BufferSize: 4 << 20, MaxPacketSize: 65536, LogLevel: "error", UpstreamCrypto: up, DownstreamCrypto: down}
 	e := &env{t: t, client: base, server: base, backend: b}
 	e.server.Mode, e.server.BackendAddr = "server", b.LocalAddr().String()
-	e.server.UpstreamPort, e.server.DownstreamPort = fmt.Sprintf("127.0.0.1:%d", upPort), fmt.Sprintf("127.0.0.1:%d", downPort)
-	e.client.Mode, e.client.ListenAddr = "client", fmt.Sprintf("127.0.0.1:%d", freePort(t, "udp"))
+	e.server.UpstreamPort, e.server.DownstreamPort = fmt.Sprintf("%s:%d", upHost, upPort), fmt.Sprintf("%s:%d", downHost, downPort)
+	e.client.Mode, e.client.ListenAddr = "client", fmt.Sprintf("%s:%d", listenHost, freePort(t, "udp"))
 	e.client.ServerUpstream, e.client.ServerDownstream = e.server.UpstreamPort, e.server.DownstreamPort
 	return e
 }
@@ -77,7 +84,7 @@ func (e *env) start(cfg config.Config) App {
 
 func dialUDP(t *testing.T, addr string) *net.UDPConn {
 	t.Helper()
-	c, err := net.Dial("udp4", addr)
+	c, err := net.Dial("udp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +135,64 @@ func TestDirectionalCrypto(t *testing.T) {
 	defer e.start(e.client).Stop()
 	if !roundTrip(dialUDP(t, e.client.ListenAddr), []byte("asymmetric"), 10*time.Second) {
 		t.Fatal("no echo")
+	}
+}
+
+func needIPv6(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 unavailable: %v", err)
+	}
+	l.Close()
+}
+
+// 上下行分别走不同地址族（项目核心设计），本地监听与后端也各自可以是 IPv4 或 IPv6。
+func TestAddressFamilies(t *testing.T) {
+	needIPv6(t)
+	const v4, v6 = "127.0.0.1", "[::1]"
+	for _, tc := range []struct{ name, up, down, listen, backend string }{
+		{"all ipv6", v6, v6, v6, v6},
+		{"up ipv4, down ipv6", v4, v6, v4, v4},
+		{"up ipv6, down ipv4", v6, v4, v6, v4},
+		{"ipv4 tunnel, ipv6 ends", v4, v4, v6, v6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnvOn(t, config.CryptoConfig{Type: "aes-256-gcm", Password: "u"}, config.CryptoConfig{Type: "chacha20-poly1305", Password: "d"}, tc.up, tc.down, tc.listen, tc.backend)
+			defer e.start(e.server).Stop()
+			defer e.start(e.client).Stop()
+			c := dialUDP(t, e.client.ListenAddr)
+			for _, size := range []int{1, 1452, 9000, 65507} {
+				if !roundTrip(c, bytes.Repeat([]byte{byte(size)}, size), 10*time.Second) {
+					t.Fatalf("no echo for %d-byte packet", size)
+				}
+			}
+		})
+	}
+}
+
+// 监听地址的写法决定接受哪种地址族："0.0.0.0" 仅 IPv4，"[::]" 仅 IPv6，省略主机则两者都接受。
+func TestListenFamilyIsolation(t *testing.T) {
+	needIPv6(t)
+	for _, tc := range []struct {
+		host   string
+		v4, v6 bool
+	}{{"", true, true}, {"0.0.0.0", true, false}, {"[::]", false, true}} {
+		t.Run("host="+tc.host, func(t *testing.T) {
+			e := newEnv(t, config.CryptoConfig{Type: "none"}, config.CryptoConfig{Type: "none"})
+			port := freePort(t, "tcp")
+			e.server.UpstreamPort = fmt.Sprintf("%s:%d", tc.host, port)
+			defer e.start(e.server).Stop()
+			for addr, want := range map[string]bool{"127.0.0.1": tc.v4, "[::1]": tc.v6} {
+				c, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", addr, port), time.Second)
+				if (err == nil) != want {
+					t.Errorf("connect via %s: err=%v, want reachable=%v", addr, err, want)
+				}
+				if c != nil {
+					c.Close()
+				}
+			}
+		})
 	}
 }
 
@@ -198,6 +263,7 @@ func TestConfigErrorsSurfaceAtStartup(t *testing.T) {
 	bad := []config.Config{
 		{Mode: "proxy"},
 		{Mode: "client", ListenAddr: "127.0.0.1:0", ServerUpstream: "x:1"},
+		{Mode: "client", ListenAddr: "127.0.0.1:0", ServerUpstream: "2001:db8::1:9001", ServerDownstream: "x:1", UpstreamCrypto: config.CryptoConfig{Type: "none"}, DownstreamCrypto: config.CryptoConfig{Type: "none"}},
 		{Mode: "server", UpstreamPort: ":1", DownstreamPort: ":2"},
 		{Mode: "server", UpstreamPort: ":1", DownstreamPort: ":2", BackendAddr: "x:1", UpstreamCrypto: config.CryptoConfig{Type: "aes-256-gcm"}, DownstreamCrypto: config.CryptoConfig{Type: "none"}},
 	}

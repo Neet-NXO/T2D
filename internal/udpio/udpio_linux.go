@@ -21,7 +21,7 @@ type mmsghdr struct {
 	n   uint32
 }
 
-const oobSize = 64 // 足够放下一个 UDP_SEGMENT / UDP_GRO cmsg
+const oobSize = 128 // 放得下 UDP_GRO/UDP_SEGMENT 加上 IPv4 与 IPv6 两种 PKTINFO
 
 func (c *Conn) init(bufferSize int) {
 	_ = c.rc.Control(func(fd uintptr) {
@@ -37,6 +37,14 @@ func (c *Conn) init(bufferSize int) {
 			_ = unix.SetsockoptInt(s, unix.SOL_SOCKET, unix.SO_SNDBUF, bufferSize)
 		}
 		c.gro = unix.SetsockoptInt(s, unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil
+		if c.pktinfo {
+			// 双栈套接字上，来自 IPv4 的包也以 IPV6_PKTINFO（映射地址）上报
+			if c.v6 {
+				c.pktinfo = unix.SetsockoptInt(s, unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1) == nil
+			} else {
+				c.pktinfo = unix.SetsockoptInt(s, unix.IPPROTO_IP, unix.IP_PKTINFO, 1) == nil
+			}
+		}
 		_, err := unix.GetsockoptInt(s, unix.IPPROTO_UDP, unix.UDP_SEGMENT)
 		c.gso.Store(err == nil)
 	})
@@ -83,6 +91,10 @@ type Rx struct {
 	avg int // 最近的平均消息大小，用于决定下一批读多少条
 	err error
 	fn  func(fd uintptr) bool
+
+	pkt      Packet
+	scope    uint32 // 最近一次换算的链路本地作用域及其网卡名
+	scopeStr string
 }
 
 // NewRx 创建接收状态。
@@ -137,47 +149,70 @@ func (r *Rx) Read(fn PacketFunc) (int, error) {
 		chunk := b.slots[i]
 		data := chunk.Bytes()[:m.n]
 		total += len(data)
-		from := parseSockaddr(&b.names[i], m.hdr.Namelen)
-		seg := groSegment(b.oobs[i][:], int(m.hdr.Controllen))
+		p := &r.pkt
+		p.From = r.source(&b.names[i], m.hdr.Namelen)
+		seg := p.parseControl(b.oobs[i][:min(int(m.hdr.Controllen), oobSize)])
 		if seg <= 0 || seg >= len(data) {
-			fn(data, from, nil)
+			p.Data, p.Owner = data, nil
+			fn(p)
 			count++
 			continue
 		}
-		owner := chunk
+		p.Owner = chunk
 		if len(data) < rxShareMin {
-			owner = nil
+			p.Owner = nil
 		}
 		for len(data) > 0 {
 			l := min(seg, len(data))
-			fn(data[:l:l], from, owner)
+			p.Data = data[:l:l]
+			fn(p)
 			data = data[l:]
 			count++
 		}
-		if owner != nil && owner.Shared() { // 已被引用：放手，下次补一块新的
-			owner.Release()
+		if p.Owner != nil && chunk.Shared() { // 已被引用：放手，下次补一块新的
+			chunk.Release()
 			b.slots[i] = nil
 		}
 	}
+	r.pkt = Packet{}
 	r.avg = total / max(r.n, 1)
 	r.b = nil
 	rxPool.Put(b)
 	return count, nil
 }
 
-func groSegment(oob []byte, controllen int) int {
+// parseControl 解析控制消息：记录本地地址，返回 GRO 分段大小（0 表示未聚合）。
+func (p *Packet) parseControl(oob []byte) (seg int) {
+	p.Local = Local{}
 	hdrLen := unix.CmsgLen(0)
-	if controllen < hdrLen+2 {
-		return 0
+	for len(oob) >= hdrLen {
+		h := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+		l := int(h.Len)
+		if l < hdrLen || l > len(oob) {
+			return seg
+		}
+		data := oob[hdrLen:l]
+		switch {
+		case h.Level == unix.IPPROTO_UDP && h.Type == unix.UDP_GRO && len(data) >= 2:
+			seg = int(binary.NativeEndian.Uint16(data))
+		case h.Level == unix.IPPROTO_IPV6 && h.Type == unix.IPV6_PKTINFO && len(data) >= unix.SizeofInet6Pktinfo:
+			p.Local.Addr = netip.AddrFrom16([16]byte(data[:16])).Unmap()
+			if p.Local.Addr.IsLinkLocalUnicast() {
+				p.Local.Index = binary.NativeEndian.Uint32(data[16:])
+			}
+		case h.Level == unix.IPPROTO_IP && h.Type == unix.IP_PKTINFO && len(data) >= unix.SizeofInet4Pktinfo:
+			p.Local.Addr = netip.AddrFrom4([4]byte(data[4:8])) // ipi_spec_dst：本机地址
+		}
+		next := unix.CmsgSpace(l - hdrLen)
+		if next >= len(oob) {
+			return seg
+		}
+		oob = oob[next:]
 	}
-	h := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
-	if h.Level == unix.IPPROTO_UDP && h.Type == unix.UDP_GRO {
-		return int(binary.NativeEndian.Uint16(oob[hdrLen:]))
-	}
-	return 0
+	return seg
 }
 
-func parseSockaddr(sa *unix.RawSockaddrInet6, namelen uint32) netip.AddrPort {
+func (r *Rx) source(sa *unix.RawSockaddrInet6, namelen uint32) netip.AddrPort {
 	if namelen == 0 {
 		return netip.AddrPort{}
 	}
@@ -188,8 +223,11 @@ func parseSockaddr(sa *unix.RawSockaddrInet6, namelen uint32) netip.AddrPort {
 		return netip.AddrPortFrom(netip.AddrFrom4(sa4.Addr), p)
 	}
 	addr := netip.AddrFrom16(sa.Addr).Unmap()
-	if sa.Scope_id != 0 && addr.Is6() {
-		addr = addr.WithZone(zoneName(sa.Scope_id))
+	if sa.Scope_id != 0 && addr.Is6() { // 只有链路本地地址带作用域；网卡名换算需要系统调用，缓存最近一次
+		if sa.Scope_id != r.scope {
+			r.scope, r.scopeStr = sa.Scope_id, zoneName(sa.Scope_id)
+		}
+		addr = addr.WithZone(r.scopeStr)
 	}
 	return netip.AddrPortFrom(addr, p)
 }
@@ -209,6 +247,12 @@ type Tx struct {
 	sent  int
 	errno syscall.Errno
 	fn    func(fd uintptr) bool
+
+	src    []byte // 指定源地址的控制消息，空表示由内核选择
+	srcBuf [oobSize / 2]byte
+	srcOf  Local
+	zone   string // 最近一次换算的网卡名及其编号
+	zoneID uint32
 }
 
 // NewTx 创建发送状态。
@@ -238,12 +282,14 @@ func (t *Tx) send(fd uintptr) bool {
 }
 
 // Send 把一组数据报发往同一目的地址；to 无效时表示套接字已连接。
+// from 指定源地址（通常取自收到的 Packet.Local），零值表示由内核选择。
 // 返回成功发送的数据报数，以及遇到的最后一个错误（单包错误不会中断整批）。
-func (t *Tx) Send(pkts [][]byte, to netip.AddrPort) (int, error) {
+func (t *Tx) Send(pkts [][]byte, to netip.AddrPort, from Local) (int, error) {
 	var namelen uint32
 	if to.IsValid() {
 		namelen = t.setName(to)
 	}
+	t.setSource(from)
 	done := 0
 	var lastErr error
 	for len(pkts) > 0 {
@@ -268,10 +314,15 @@ func (t *Tx) Send(pkts [][]byte, to netip.AddrPort) (int, error) {
 				continue
 			}
 			lastErr = t.errno
-			if t.segs[t.first] > 1 && isGSOError(t.errno) {
-				// 路径或网卡不支持 GSO：永久退回普通发送，并重发本条及其后的数据报。
-				t.c.gso.Store(false)
-				used = 0
+			noSource := len(t.src) > 0 && isSourceError(t.errno)
+			if noSource || t.segs[t.first] > 1 && isGSOError(t.errno) {
+				if noSource {
+					t.src = nil // 该地址已从本机移除（例如 IPv6 临时地址过期）：本次改由内核选择
+				} else {
+					// 路径或网卡不支持 GSO：永久退回普通发送
+					t.c.gso.Store(false)
+				}
+				used = 0 // 重发本条及其后的数据报
 				for i := 0; i < t.first; i++ {
 					used += t.segs[i]
 				}
@@ -288,6 +339,10 @@ func (t *Tx) Send(pkts [][]byte, to netip.AddrPort) (int, error) {
 
 func isGSOError(e syscall.Errno) bool {
 	return errors.Is(e, unix.EIO) || errors.Is(e, unix.EINVAL) || errors.Is(e, unix.EMSGSIZE) || errors.Is(e, unix.EOPNOTSUPP)
+}
+
+func isSourceError(e syscall.Errno) bool {
+	return e == unix.EINVAL || e == unix.EADDRNOTAVAIL || e == unix.ENETUNREACH || e == unix.ENODEV
 }
 
 func (t *Tx) build(pkts [][]byte, namelen uint32) int {
@@ -324,24 +379,58 @@ func (t *Tx) build(pkts [][]byte, namelen uint32) int {
 			h.Name = nil
 		}
 		h.Namelen = namelen
+		oob := t.oobs[msgs][:]
+		n := copy(oob, t.src)
 		if used-start > 1 {
-			oob := t.oobs[msgs][:]
-			ch := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
-			ch.Level = unix.IPPROTO_UDP
-			ch.Type = unix.UDP_SEGMENT
-			ch.SetLen(unix.CmsgLen(2))
-			binary.NativeEndian.PutUint16(oob[unix.CmsgLen(0):], uint16(seg))
+			n += putCmsg(oob[n:], unix.IPPROTO_UDP, unix.UDP_SEGMENT, 2, func(d []byte) { binary.NativeEndian.PutUint16(d, uint16(seg)) })
+		}
+		if n > 0 {
 			h.Control = &oob[0]
-			h.SetControllen(unix.CmsgSpace(2))
 		} else {
 			h.Control = nil
-			h.SetControllen(0)
 		}
+		h.SetControllen(n)
 		t.segs[msgs] = used - start
 		msgs++
 	}
 	t.count = msgs
 	return used
+}
+
+// putCmsg 写入一个控制消息，返回占用的空间。
+func putCmsg(b []byte, level, typ int32, size int, fill func([]byte)) int {
+	h := (*unix.Cmsghdr)(unsafe.Pointer(&b[0]))
+	h.Level, h.Type = level, typ
+	h.SetLen(unix.CmsgLen(size))
+	fill(b[unix.CmsgLen(0):unix.CmsgLen(size)])
+	return unix.CmsgSpace(size)
+}
+
+// setSource 准备指定源地址的控制消息；地址不变时复用。
+func (t *Tx) setSource(from Local) {
+	if !from.Addr.IsValid() {
+		t.src = nil
+		return
+	}
+	if from == t.srcOf && len(t.src) > 0 {
+		return
+	}
+	t.srcOf = from
+	clear(t.srcBuf[:])
+	var n int
+	if t.c.v6 {
+		n = putCmsg(t.srcBuf[:], unix.IPPROTO_IPV6, unix.IPV6_PKTINFO, unix.SizeofInet6Pktinfo, func(d []byte) {
+			a := from.Addr.As16()
+			copy(d, a[:])
+			binary.NativeEndian.PutUint32(d[16:], from.Index)
+		})
+	} else {
+		n = putCmsg(t.srcBuf[:], unix.IPPROTO_IP, unix.IP_PKTINFO, unix.SizeofInet4Pktinfo, func(d []byte) {
+			a := from.Addr.Unmap().As4()
+			copy(d[4:], a[:])
+		})
+	}
+	t.src = t.srcBuf[:n]
 }
 
 func (t *Tx) setName(to netip.AddrPort) uint32 {
@@ -355,7 +444,13 @@ func (t *Tx) setName(to netip.AddrPort) uint32 {
 	}
 	t.name.Family = unix.AF_INET6
 	t.name.Addr = addr.As16()
-	t.name.Scope_id = zoneID(addr.Zone())
+	t.name.Scope_id = 0
+	if z := addr.Zone(); z != "" {
+		if z != t.zone {
+			t.zone, t.zoneID = z, zoneID(z)
+		}
+		t.name.Scope_id = t.zoneID
+	}
 	putPort(&t.name.Port, to.Port())
 	return unix.SizeofSockaddrInet6
 }

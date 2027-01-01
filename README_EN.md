@@ -47,6 +47,16 @@ Because upstream/downstream addresses are independent, you can deploy with:
 
 You can also separate by ISP, DC egress, or policy route per direction.
 
+IPv6 works everywhere: local listener, both tunnel directions, backend address and traffic inside the tunnel, including error correction and out-of-band reads. The listen address decides which family is accepted, so the isolation is strict:
+
+| Form | Accepts |
+|---|---|
+| `:9001` | IPv4 and IPv6 |
+| `0.0.0.0:9001` | IPv4 only |
+| `[::]:9001` | IPv6 only |
+
+IPv6 addresses need brackets, for example `[2001:db8::1]:9001`. See `CONFIG_GUIDE_EN.md` for details.
+
 ### 4) Handling the nesting problems
 
 | Problem | Approach |

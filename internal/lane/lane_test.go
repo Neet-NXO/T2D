@@ -18,14 +18,16 @@ import (
 	"t2d/internal/wire"
 )
 
-func tcpPair(t testing.TB) (client, server *net.TCPConn) {
+func tcpPair(t testing.TB) (client, server *net.TCPConn) { return tcpPairOn(t, "127.0.0.1:0") }
+
+func tcpPairOn(t testing.TB, listen string) (client, server *net.TCPConn) {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("%s unavailable: %v", listen, err)
 	}
 	defer ln.Close()
-	c, err := net.Dial("tcp4", ln.Addr().String())
+	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +50,12 @@ func suite(t testing.TB, typ crypto.CipherType, password string) *crypto.Suite {
 
 func handshake(t testing.TB, cs, ss *crypto.Suite, role wire.Role) (cl, sv *Conn, cerr, serr error) {
 	t.Helper()
-	a, b := tcpPair(t)
+	return handshakeOn(t, "127.0.0.1:0", cs, ss, role)
+}
+
+func handshakeOn(t testing.TB, listen string, cs, ss *crypto.Suite, role wire.Role) (cl, sv *Conn, cerr, serr error) {
+	t.Helper()
+	a, b := tcpPairOn(t, listen)
 	tcpopt.Apply(a)
 	tcpopt.Apply(b)
 	done := make(chan struct{})
@@ -108,10 +115,16 @@ func TestLegacyPeerIsReported(t *testing.T) {
 
 // 数据面在普通记录与分片两种模式之间来回切换，必须做到不丢、不重、有序。
 func TestDataSurvivesModeSwitching(t *testing.T) {
-	for _, typ := range []crypto.CipherType{crypto.CipherNone, crypto.CipherXOR, crypto.CipherAES256GCM, crypto.CipherXChaCha20Poly1305} {
-		t.Run(string(typ), func(t *testing.T) {
-			s := suite(t, typ, "pw")
-			cl, sv, ce, se := handshake(t, s, s, wire.RoleUpstream)
+	for _, tc := range []struct {
+		typ    crypto.CipherType
+		listen string
+	}{
+		{crypto.CipherNone, "127.0.0.1:0"}, {crypto.CipherXOR, "127.0.0.1:0"}, {crypto.CipherAES256GCM, "127.0.0.1:0"},
+		{crypto.CipherXChaCha20Poly1305, "127.0.0.1:0"}, {crypto.CipherAES256GCM, "[::1]:0"},
+	} {
+		t.Run(string(tc.typ)+"@"+tc.listen, func(t *testing.T) {
+			s := suite(t, tc.typ, "pw")
+			cl, sv, ce, se := handshakeOn(t, tc.listen, s, s, wire.RoleUpstream)
 			if ce != nil || se != nil {
 				t.Fatal(ce, se)
 			}

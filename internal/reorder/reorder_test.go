@@ -95,14 +95,20 @@ func TestSkipsGapAfterHoldAndDeliversLate(t *testing.T) {
 
 func TestResyncAfterPeerRestart(t *testing.T) {
 	for _, jump := range []uint32{1 << 20, ^uint32(0) - 1<<20} { // 远超前、远落后
-		h := newHarness(time.Hour)
+		h := newHarness(20 * time.Millisecond)
 		h.push(1000)
 		h.push(1002)
-		h.push(1000+jump, 1001+jump)
-		h.expect(t, 1000, 1002, 1000+jump, 1001+jump)
+		h.push(1000 + jump) // 旧会话仍活跃：直接投递，不影响窗口
+		h.expect(t, 1000, 1000+jump)
+		time.Sleep(60 * time.Millisecond)
+		h.expect(t, 1002)
+		h.push(1001+jump, 1003+jump) // 旧会话已沉寂：以新序号重新同步
+		h.push(1002 + jump)
+		h.expect(t, 1001+jump, 1002+jump, 1003+jump)
 	}
-	h := newHarness(time.Hour)
+	h := newHarness(5 * time.Millisecond)
 	for _, base := range []uint32{5, 5 + 1<<25, 77} {
+		time.Sleep(20 * time.Millisecond)
 		h.PushExpress([]Item{item(base), item(base + 2), item(base + 1), item(base + 2), item(base)})
 		h.expect(t, base, base+2, base+1)
 	}
@@ -153,6 +159,32 @@ func TestHeldBytesAreBounded(t *testing.T) {
 	}
 	if h.heldB > maxHeld || len(h.got) == 0 {
 		t.Fatalf("held %d bytes, delivered %d", h.heldB, len(h.got))
+	}
+}
+
+// 回归：一条 lane 停滞后恢复，送来远远落后的数据。万兆下几十毫秒就是数万个包，
+// 不得当成对端重启而让窗口跳回去，否则后续正常数据会被成批作废。
+func TestVeryLateLaneDoesNotResetWindow(t *testing.T) {
+	h := newHarness(10 * time.Millisecond)
+	h.push(0)
+	const n = 200000
+	c := bufpool.Get(4)
+	c.Retain(2 * n)
+	batch := func(from, to uint32) {
+		items := make([]Item, 0, to-from)
+		for i := from; i < to; i++ {
+			items = append(items, Item{Seq: i, Data: c.Bytes()[:4], Ref: c})
+		}
+		h.Push(items)
+	}
+	batch(2, 1000) // 1 丢失，超时后跳过
+	time.Sleep(40 * time.Millisecond)
+	batch(1000, n)
+	h.got = h.got[:0]
+	h.push(1, n, 1) // 落后 20 万个序号：补投一次，窗口保持不动，重复的丢弃
+	h.expect(t, 1, n)
+	if s := h.stats.Skipped.Load(); s != 1 {
+		t.Fatalf("skipped %d, want 1", s)
 	}
 }
 

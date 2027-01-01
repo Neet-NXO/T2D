@@ -41,6 +41,8 @@ type Conn struct {
 	v6  bool
 	gro bool
 	gso atomic.Bool
+	// pktinfo 表示监听在通配地址上，需要记录每个包到达的本地地址并从同一地址回复。
+	pktinfo bool
 }
 
 // UDPConn 返回底层连接。
@@ -55,11 +57,28 @@ func (c *Conn) GSO() bool { return c.gso.Load() }
 // GRO 报告当前是否使用 GRO 接收。
 func (c *Conn) GRO() bool { return c.gro }
 
-// PacketFunc 处理一个收到的数据报。
+// Local 是数据报到达本机时的目的地址；零值表示未知或无需指定。
 //
-// owner 为 nil 时 pkt 仅在回调期间有效，需要保留则必须复制；
-// owner 非 nil 时可以对它 Retain 来继续持有 pkt，用完后 Release，从而省去一次复制。
-type PacketFunc func(pkt []byte, from netip.AddrPort, owner *bufpool.Chunk)
+// 监听通配地址的主机往往有多个地址（IPv6 尤其如此：稳定地址、临时地址、多个前缀并存）。
+// 若由内核按路由自行选择回包的源地址，就可能与对端访问的地址不同，对端会当成陌生来源而丢弃。
+type Local struct {
+	Addr netip.Addr
+	// Index 仅在 Addr 为链路本地地址时有意义：同一地址可能存在于多块网卡。
+	Index uint32
+}
+
+// Packet 是一个收到的数据报，仅在回调期间有效。
+type Packet struct {
+	Data  []byte
+	From  netip.AddrPort
+	Local Local
+	// Owner 为 nil 时，需要保留 Data 则必须复制；
+	// 非 nil 时可以对它 Retain 来继续持有 Data，用完后 Release，从而省去一次复制。
+	Owner *bufpool.Chunk
+}
+
+// PacketFunc 处理一个收到的数据报。
+type PacketFunc func(p *Packet)
 
 // Listen 监听本地 UDP 地址。
 func Listen(addr *net.UDPAddr, bufferSize int) (*Conn, error) {
@@ -67,7 +86,7 @@ func Listen(addr *net.UDPAddr, bufferSize int) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return wrap(uc, bufferSize)
+	return wrap(uc, bufferSize, addr == nil || addr.IP == nil || addr.IP.IsUnspecified())
 }
 
 // Dial 创建一个已连接的 UDP 套接字。
@@ -76,7 +95,7 @@ func Dial(addr *net.UDPAddr, bufferSize int) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return wrap(uc, bufferSize)
+	return wrap(uc, bufferSize, false)
 }
 
 func networkFor(addr *net.UDPAddr) string {
@@ -86,13 +105,13 @@ func networkFor(addr *net.UDPAddr) string {
 	return "udp"
 }
 
-func wrap(uc *net.UDPConn, bufferSize int) (*Conn, error) {
+func wrap(uc *net.UDPConn, bufferSize int, wildcard bool) (*Conn, error) {
 	rc, err := uc.SyscallConn()
 	if err != nil {
 		uc.Close()
 		return nil, err
 	}
-	c := &Conn{uc: uc, rc: rc}
+	c := &Conn{uc: uc, rc: rc, pktinfo: wildcard}
 	c.init(bufferSize)
 	return c, nil
 }

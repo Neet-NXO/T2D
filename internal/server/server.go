@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"t2d/internal/bufpool"
 	"t2d/internal/config"
 	"t2d/internal/crypto"
 	"t2d/internal/lane"
@@ -83,8 +82,8 @@ func New(cfg *config.Config) (*Server, error) {
 		return nil, fmt.Errorf("downstream_crypto: %w", err)
 	}
 	for name, v := range map[string]string{"upstream_port": cfg.UpstreamPort, "downstream_port": cfg.DownstreamPort, "backend_addr": cfg.BackendAddr} {
-		if v == "" {
-			return nil, fmt.Errorf("%s is required in server mode", name)
+		if err := config.CheckAddr(name, v); err != nil {
+			return nil, err
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -108,7 +107,7 @@ func (s *Server) Start() error {
 		lc := net.ListenConfig{Control: tcpopt.Control(config.TCPBuffer()), KeepAlive: config.KeepAlive}
 		// Go 1.24+ 的监听套接字默认使用 MPTCP，上面设置的多数 TCP 选项在其上不生效，也不会传给接受的连接。
 		lc.SetMultipathTCP(false)
-		ln, err := lc.Listen(s.ctx, "tcp", l.addr)
+		ln, err := lc.Listen(s.ctx, config.ListenNetwork(l.addr), l.addr)
 		if err != nil {
 			_ = s.Stop()
 			return fmt.Errorf("listen %s on %s: %w", l.role, l.addr, err)
@@ -293,7 +292,7 @@ func (s *Server) sessionFor(p *peer, id uint32) *session {
 }
 
 func (s *Server) toBackend(tx *udpio.Tx, pkts [][]byte) {
-	n, err := tx.Send(pkts, netip.AddrPort{})
+	n, err := tx.Send(pkts, netip.AddrPort{}, udpio.Local{})
 	bytes := 0
 	for _, p := range pkts {
 		bytes += len(p)
@@ -313,15 +312,15 @@ func (s *Server) readBackend(p *peer, sess *session) {
 	batch := p.down.Queue.NewBatch()
 	for {
 		packets, bytes := 0, 0
-		_, err := rx.Read(func(b []byte, _ netip.AddrPort, owner *bufpool.Chunk) {
+		_, err := rx.Read(func(b *udpio.Packet) {
 			packets++
-			bytes += len(b)
-			if len(b) > s.cfg.MaxPacketSize {
+			bytes += len(b.Data)
+			if len(b.Data) > s.cfg.MaxPacketSize {
 				s.stats.Errors.Add(1)
-				s.oversize.Warnf("Dropped %d-byte backend packet: exceeds max_packet_size=%d", len(b), s.cfg.MaxPacketSize)
+				s.oversize.Warnf("Dropped %d-byte backend packet: exceeds max_packet_size=%d", len(b.Data), s.cfg.MaxPacketSize)
 				return
 			}
-			batch.Add(sess.flow, b, owner)
+			batch.Add(sess.flow, b.Data, b.Owner)
 		})
 		batch.Commit()
 		if packets > 0 {
