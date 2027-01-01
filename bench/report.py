@@ -55,6 +55,35 @@ def inner_table(suite, key="mbps", fmt="{:.0f}", cols=None):
         table(["场景"] + [NAMES.get(v, v) for v in vs], [[s.split("|")[0]] + [val(suite, s, v, key, fmt) for v in vs] for s in ss])
 
 
+if any(k[0].startswith("10g") for k in data):
+    NAMES.update({"direct": "裸 VXLAN", "old": "旧版", "old+bbr+64M": "旧版（手工调优）"})
+
+    def cell(suite, s, v, key="steady_mbps", fmt="{:.0f}", **k):
+        rs = data.get((suite, s, v), [])
+        bad = [r["error"] for r in rs if "error" in r]
+        return ("内存失控，已终止" if "runaway" in bad[0] else "失败") if bad else val(suite, s, v, key, fmt, **k)
+
+    vs = ["old", "old+bbr+64M", "new"]
+    print("### 1. 丢包与时延对吞吐的影响（Mbps）\n")
+    table(["RTT", "丢包"] + [NAMES[v] for v in vs], [s.split("|") + [cell("10g-udp", s, v) for v in vs] for s in scenes("10g-udp")])
+    print("### 2. 同一测试的单向时延中位数（ms；物理值分别为 5 与 40）\n")
+    table(["RTT", "丢包"] + [NAMES[v] for v in vs], [s.split("|") + [cell("10g-udp", s, v, "lat_p50_ms") for v in vs] for s in scenes("10g-udp")])
+    print("### 3. 非满载时的表现（RTT 10ms，物理单向时延 5ms）\n")
+    table(["负载", "丢包", "变体", "吞吐 Mbps", "p50 ms", "p99 ms", "CPU 秒/Gbit"],
+          [s.split("|") + [NAMES[v]] + [cell("10g-load", s, v, k, f, span=False) for k, f in (("steady_mbps", "{:.0f}"), ("lat_p50_ms", "{:.1f}"), ("lat_p99_ms", "{:.1f}"), ("cpu_s_per_gbit", "{:.2f}"))]
+           for s in scenes("10g-load") for v in vs[1:]])
+    print("### 4. 加密算法（RTT 10ms，无丢包）\n")
+    table(["算法"] + [f"{NAMES[v]} {t}" for v in vs[1:] for t in ("Mbps", "CPU 秒/Gbit")],
+          [[s] + [cell("10g-cipher", s, v, k, f, span=False) for v in vs[1:] for k, f in (("steady_mbps", "{:.0f}"), ("cpu_s_per_gbit", "{:.2f}"))] for s in scenes("10g-cipher")])
+    print("### 5. 下行方向与小包（RTT 10ms，无丢包）\n")
+    table(["场景"] + [NAMES[v] for v in vs[1:]], [["下行，1420 字节，Mbps"] + [cell("10g-down", s, v) for v in vs[1:]] for s in scenes("10g-down")]
+          + [["上行，128 字节，万包/秒"] + ["—" if (x := val("10g-small", s, v, "kpps", "{:.0f}", span=False)) in ("—", "失败") else f"{float(x) / 10:.0f}" for v in vs[1:]] for s in scenes("10g-small")])
+    print("### 6. 隧道内 TCP（4 条流，RTT 10ms，Mbps）\n")
+    tv = ["direct", "old+bbr+64M", "new"]
+    table(["丢包", "内层算法"] + [NAMES[v] for v in tv], [[s.split("|")[0], s.split("|")[1].upper()] + [cell("10g-tcp", s, v, "mbps") for v in tv] for s in scenes("10g-tcp")])
+    print(f"共 {len(rows)} 次测试。")
+    sys.exit()
+
 print("### 1. 不同丢包率下的隧道内 TCP 吞吐（Mbps）\n\n链路 200Mbps，RTT 80ms，单条 TCP 流。\n"); inner_table("loss")
 print("### 2. 同一测试中内层 TCP 看到的 RTT（ms，链路本身为 80ms）\n"); inner_table("loss", "inner_rtt_ms")
 print("### 3. 有损链路上的 CPU 开销（两端合计，每传输 1 Gbit 消耗的 CPU 秒数）\n")

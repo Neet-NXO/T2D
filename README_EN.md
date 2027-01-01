@@ -123,7 +123,7 @@ go build -o build/t2d ./cmd/t2d
 - Avoid `none` and `xor` in production.
 - Make sure the kernel provides BBR (`modprobe tcp_bbr`). T2D enables it for its own connections only; the system default is left alone. Without BBR it falls back to 16 CUBIC lanes and logs a warning, and throughput on lossy paths drops considerably.
 - Run as root or grant `CAP_NET_ADMIN` and `CAP_NET_RAW`. T2D works without them, with reduced performance:
-  - `CAP_NET_ADMIN`: 16MB socket buffers (otherwise kernel autotuning is used).
+  - `CAP_NET_ADMIN`: large socket buffers (otherwise kernel autotuning is used, which limits throughput on long fat paths).
   - `CAP_NET_RAW`: out-of-band access to out-of-order segments (otherwise lossy paths suffer head-of-line blocking).
 - For WireGuard, set explicit `MTU = 1420`; if you have extra encapsulation (PPPoE/VLAN/IPv6), test `1380` or `1360`.
 
@@ -134,7 +134,7 @@ Fixed in code or adjusted at runtime:
 - queue delay target and batch sizes
 - parity ratio and resequencing timeout
 - keepalive interval
-- TCP/UDP socket buffers (16MB)
+- TCP/UDP socket buffers (TCP 4-64MB depending on system memory, UDP 16MB)
 
 ## Repository Layout
 

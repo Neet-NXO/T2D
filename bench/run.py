@@ -12,7 +12,7 @@
 用法：
   bench/run.py --t2d new=build/T2D --t2d old=/path/to/old --suite all --out bench/results
 """
-import argparse, json, os, re, shutil, signal, statistics, subprocess, sys, tempfile, time
+import argparse, json, os, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time
 
 CLI, SRV = "t2dcli", "t2dsrv"
 LANC, LANS = "t2dlanc", "t2dlans"  # 万兆测试中 T2D 两侧的“局域网主机”
@@ -114,7 +114,19 @@ class Env:
         time.sleep(0.4)
         c_ = self.spawn(wrap + [binary, "-config", f"{self.tmp}/cli.json"], CLI, "t2d-cli")
         self.t2d = (c_, s)
+        self.runaway = None
+        threading.Thread(target=self.watch_memory, daemon=True).start()
         time.sleep(1.5)
+
+    def watch_memory(self, limit_mb=8192):
+        """旧版下行过载时内存无上限增长，万兆下几秒就会耗尽整机内存；超限即终止并记录。"""
+        while all(p.poll() is None for p in self.t2d):
+            for p in self.t2d:
+                if (m := rss_mb(p.pid, "VmRSS")) > limit_mb:
+                    self.runaway = f"memory runaway: {m / 1024:.1f} GiB"
+                    p.kill()
+                    return
+            time.sleep(0.05)
 
     def start_wg(self, endpoint):
         keys = {}
@@ -277,8 +289,13 @@ def udp_test(bindir, binary, crypto, direction, size=1420, mbps=0, dur=8, link=N
         e.spawn([f"{bindir}/udpbench", "server", "-listen", "127.0.0.1:51820"], SRV, "ub")
         e.start_t2d(binary, crypto)
         u0 = e.usage()
-        r = json.loads(e.ns(CLI, [f"{bindir}/udpbench", "client", "-to", "127.0.0.1:51820", "-dir", direction, "-size", str(size),
-                                  "-mbps", str(mbps), "-dur", f"{dur}s"], timeout=dur + 60))
+        try:
+            r = json.loads(e.ns(CLI, [f"{bindir}/udpbench", "client", "-to", "127.0.0.1:51820", "-dir", direction, "-size", str(size),
+                                      "-mbps", str(mbps), "-dur", f"{dur}s"], timeout=dur + 60))
+        except RuntimeError as x:
+            raise RuntimeError(e.runaway or str(x)) from None
+        if e.runaway:
+            return {"error": e.runaway}
         u1 = e.usage()
         c = [b - a for a, b in zip(u0, u1)]
         gbit = r["received"] * size * 8 / 1e9
@@ -373,6 +390,42 @@ def outage_test(bindir, binary, secs):
 INNER = ("cubic", "bbr")
 
 
+def suites_10g(bindir, bins, reps):
+    """万兆链路。UDP 负载以 9Gbps 恒速发送（链路扣除包头后约 9.3Gbps），统计去掉起步 2 秒后的稳态。"""
+    new, old = bins["new"], bins.get("old")
+    link = lambda loss, delay: dict(rate=10000, delay=delay, loss=loss, queue=20 if delay == "5ms" else 50)
+    vs = [("new", new, "cubic", {})]
+    if old:  # 旧版分别取出厂系统参数，以及手工调到最优（BBR + 64MB 缓冲）
+        vs += [("old", old, "cubic", {}), ("old+bbr+64M", old, "bbr", {"mem_max": 64 << 20})]
+    def udp(b, c, d, lk, cc="cubic", dur=12, mbps=9000, **k):
+        return lambda: udp_test(bindir, b, c, d, mbps=mbps, dur=dur, link=lk, outer_cc=cc, **k)
+
+    aes = "aes-128-gcm"
+    # 上行方向：旧版在该方向有背压，不会内存失控，能代表它的最好水平；新版两个方向实现相同
+    for rtt, delay in ((10, "5ms"), (80, "40ms")):
+        for loss in (0, 0.01, 0.1, 1, 3):
+            for n, b, cc, env in vs:
+                yield "10g-udp", f"{rtt}ms|{loss}%", n, reps, udp(b, aes, "up", link(loss, delay), cc, **env)
+    for c in ("none", "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "xchacha20-poly1305"):
+        for n, b, cc, env in vs:
+            if n != "old":
+                yield "10g-cipher", c, n, reps, udp(b, c, "up", link(0, "5ms"), cc, dur=8, **env)
+    for n, b, cc, env in vs:
+        if n != "old":
+            yield "10g-down", "down|10ms|0%", n, reps, udp(b, aes, "down", link(0, "5ms"), cc, dur=8, **env)
+            yield "10g-small", "up|128B", n, reps, udp(b, aes, "up", link(0, "5ms"), cc, dur=8, size=128, mbps=3000, **env)
+    for load in (3000, 6000):
+        for loss in (0, 1):
+            for n, b, cc, env in vs:
+                if n != "old":
+                    yield "10g-load", f"{load}Mbps|{loss}%", n, reps, udp(b, aes, "up", link(loss, "5ms"), cc, dur=8, mbps=load, **env)
+    for loss in (0, 0.1, 1):
+        for inner in INNER:
+            for n, b, cc, env in [("direct", None, "cubic", {})] + [v for v in vs if v[0] != "old"]:
+                env = {k: v for k, v in env.items() if k != "mem_max"}
+                yield "10g-tcp", f"{loss}%|{inner}", n, reps, lambda b=b, cc=cc, env=env, inner=inner, loss=loss: vx_test(bindir, b, link(loss, "5ms"), inner, cc, dur=8, **env)
+
+
 def suites(bindir, bins, reps):
     """生成 (套件, 场景, 变体, 次数, 函数)。变体 direct 为不经过 T2D 的裸 WireGuard/UDP。"""
     new, old = bins["new"], bins.get("old")
@@ -426,7 +479,7 @@ def suites(bindir, bins, reps):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--t2d", action="append", required=True, metavar="new=PATH|old=PATH")
-    ap.add_argument("--suite", default="all", help="逗号分隔：forward,steady,idle,outage,latency,loss,rtt,burst,upload,parallel,bufferbloat,degraded")
+    ap.add_argument("--suite", default="all", help="10g（或 10g-udp 等子项），或逗号分隔：forward,steady,idle,outage,latency,loss,rtt,burst,upload,parallel,bufferbloat,degraded")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--only", default="", help="只运行 '场景/变体' 匹配该正则的项，可配合更大的 --reps 为波动大的场景补充采样")
     ap.add_argument("--bin", default=os.path.join(ROOT, "build", "bench"), help="linkem / udpbench / wireguard 所在目录，缺失时自动构建")
@@ -447,7 +500,10 @@ def main():
             r = json.loads(l)
             k = (r["suite"], r["scene"], r["variant"])
             done[k] = done.get(k, 0) + 1
-    for suite, scene, variant, n, fn in suites(a.bin, bins, a.reps):
+    plan = suites_10g(a.bin, bins, a.reps) if a.suite.startswith("10g") else suites(a.bin, bins, a.reps)
+    if a.suite == "10g":
+        want = None
+    for suite, scene, variant, n, fn in plan:
         if (want and suite not in want) or not re.search(a.only, f"{scene}/{variant}"):
             continue
         for i in range(done.get((suite, scene, variant), 0), n):

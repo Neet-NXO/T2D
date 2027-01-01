@@ -46,7 +46,7 @@ Common optional fields:
 | `reconnect_max_interval` | 30 | Maximum client reconnect delay in seconds |
 | `reconnect_jitter_ms` | 0 | Random jitter added to the delay |
 | `session_timeout` | 300 | Idle UDP session timeout in seconds; the server also uses it to remove offline clients |
-| `buffer_size` | 65536 | TCP read buffer per lane and byte limit of the send queue per direction (never below 512KB internally). The 4MB in the templates suits almost every deployment |
+| `buffer_size` | 65536 | TCP read buffer per lane and byte limit of the send queue per direction (never below 512KB internally, raised to about 20ms worth of data at high rates). The 4MB in the templates suits almost every deployment |
 | `max_packet_size` | 65536 | Largest UDP packet accepted locally. Larger packets are dropped with a warning instead of being truncated and forwarded |
 | `log_level` | info | `debug` / `info` / `warn` / `error` |
 

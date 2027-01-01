@@ -46,7 +46,7 @@
 | `reconnect_max_interval` | 30 | 客户端重连最大间隔（秒） |
 | `reconnect_jitter_ms` | 0 | 客户端重连随机抖动（毫秒） |
 | `session_timeout` | 300 | UDP 会话空闲超时（秒）；服务端也用它清理离线客户端 |
-| `buffer_size` | 65536 | 每条 lane 的 TCP 读缓冲，同时是每个方向发送队列的字节上限（内部不低于 512KB）。模板中的 4MB 适合绝大多数场景 |
+| `buffer_size` | 65536 | 每条 lane 的 TCP 读缓冲，同时是每个方向发送队列的字节上限（内部不低于 512KB，高速时按约 20ms 的数据量自动放宽）。模板中的 4MB 适合绝大多数场景 |
 | `max_packet_size` | 65536 | 本端接受的最大 UDP 包。超过的包会被丢弃并告警，而不是截断后继续转发 |
 | `log_level` | info | `debug` / `info` / `warn` / `error` |
 

@@ -128,7 +128,7 @@ go build -o build/t2d ./cmd/t2d
 - 生产环境避免 `none` / `xor`。
 - 确保内核提供 BBR（`modprobe tcp_bbr`）。T2D 会为自己的连接单独启用，无需修改系统默认算法；没有 BBR 时会退回 16 条 CUBIC lane 并打印告警，有损链路上的吞吐会明显下降。
 - 建议以 root 运行，或授予 `CAP_NET_ADMIN` 和 `CAP_NET_RAW`。缺少时仍可正常工作，只是性能退化：
-  - `CAP_NET_ADMIN`：使用 16MB 套接字缓冲（否则由内核自动调优）。
+  - `CAP_NET_ADMIN`：使用大容量套接字缓冲（否则由内核自动调优，长距离高带宽链路的吞吐会受限）。
   - `CAP_NET_RAW`：旁路读取乱序段（否则有损链路上存在队头阻塞）。
 - WireGuard 建议显式设置 `MTU = 1420`；若叠加 PPPoE/VLAN/IPv6，可试 `1380` 或 `1360`。
 
@@ -139,7 +139,7 @@ go build -o build/t2d ./cmd/t2d
 - 队列时延目标、批处理大小
 - 冗余比例、重排等待时间
 - 保活间隔
-- TCP/UDP socket buffer（16MB）
+- TCP/UDP socket buffer（TCP 按机器内存取 4～64MB，UDP 为 16MB）
 
 ## 目录结构
 
